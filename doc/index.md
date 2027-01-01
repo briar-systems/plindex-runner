@@ -2,7 +2,7 @@
 
 The [public catalog](https://github.com/briar-systems/plindex) defines what to compute. This repository defines how to measure it. The website consumes immutable publications and must never need an active lab. Anyone should be able to inspect or independently reproduce a campaign without private services.
 
-**Implemented boundary:** [discover a local tree](discovery.md), resolve a [plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) selection and print a dry run. A successful plan is not approval to run. The [native lab](lab.md) compares C, Rust and mach in one of four execution contexts with [optional counters](counters.md). The separate [reviewed local workflow](local.md) builds C and Rust, checks a [common driver](u32.md) and records [paired statistics](analysis.md). No clock changes, hardware qualification or publication.
+**Implemented boundary:** [discover a local tree](discovery.md), resolve a [plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) selection and print a dry run. A successful plan is not approval to run. The [native lab](lab.md) compares C, Rust and mach in one of four execution contexts with [optional counters](counters.md). The separate [reviewed local workflow](local.md) builds C and Rust, checks a [common driver](u32.md) and records [paired statistics](analysis.md). [Score replay](scoring.md) calculates points and ranks from an explicit observation matrix. No clock changes, hardware qualification or publication.
 
 **Design for later phases:**
 

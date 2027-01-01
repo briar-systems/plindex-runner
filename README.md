@@ -16,6 +16,10 @@ mach run . -- discover ../plindex
 
 The dry run supports one thread on `linux-x86_64` with `x86-64-v1` through `x86-64-v4` or `native`. A valid selection does not qualify the host or authorize execution.
 
+## Score calculations
+
+Use `mach run . -- score <matrix.tsv>` to [replay a matched scorecard](doc/scoring.md). This read-only calculator handles per-task and dimension ranks, missing evidence and the `balanced-v1` overall score. It does not qualify or publish measurements.
+
 ## Reviewed local runs
 
 For the [native lab](doc/lab.md), review the sources first. On Linux x86-64 use `mach run . -- lab --reviewed ../plindex sum-u32 strict out/my-run` for C, Rust and mach. Append `isolated`, `interop` or `end-to-end` to select another boundary. The lab records linked assembly, every sample and [separate hardware counter passes](doc/counters.md). **No sandbox, no qualified results.**
