@@ -1,0 +1,178 @@
+# path rules and text reads for a stationary local checkout
+
+use A: std.allocator;
+use std.collections.sort;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use io: std.io.error;
+use std.text.utf8;
+use std.types.bool.bool;
+use std.types.char.char_is_digit;
+use std.types.char.char_is_lower;
+use std.types.path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_copy_slice;
+use std.types.string.str_join;
+use std.types.string.str_len;
+
+# a child as spelled on disk, independent of the host path separator
+# ---
+# name:     single directory entry
+# relative: slash-separated path from the checkout root
+pub rec Entry {
+    name:     str;
+    relative: str;
+}
+
+# use the same portable spelling for selections and directory-derived IDs
+# ---
+# s:   decoded name
+# ret: whether the ID fits a plan field and is a single safe component
+pub fun identifier(s: str) bool {
+    if (s == nil || !char_is_lower(s[0])) { ret 0; }
+    var i: usize = 1;
+    for (s[i] != 0) {
+        val c: u8 = s[i];
+        if (i >= 64 || (!char_is_lower(c) && !char_is_digit(c) && c != '-')) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# largest positive integer representable in plan v1
+pub val MAX_VERSION: i64 = 2147483647;
+
+# require one spelling per positive version within the plan range
+# ---
+# name: version directory name
+# ret:  version number or zero for an invalid name
+pub fun version(name: str) i64 {
+    if (name[0] != 'v' || name[1] < '1' || name[1] > '9') { ret 0; }
+    var n: i64   = 0;
+    var i: usize = 1;
+    for (name[i] != 0) {
+        if (!char_is_digit(name[i])) { ret 0; }
+        val digit: i64 = (name[i] - '0')::i64;
+        n = n * 10 + digit;
+        if (n > MAX_VERSION) { ret 0; }
+        i = i + 1;
+    }
+    ret n;
+}
+
+# attach a location without losing the reason if allocation fails
+# ---
+# heap:     snapshot arena
+# location: path to diagnose
+# reason:   what failed
+# ret:      diagnostic text
+pub fun at(heap: *A.Allocator, location: str, reason: str) str {
+    val msg: res[str, StrError] = str_join(heap, location, ": ", reason);
+    if (sel msg.err) { ret reason; }
+    ret msg.ok;
+}
+
+# check each component before descending or opening, never accepting links or devices
+# ---
+# heap:     snapshot arena
+# root:     checkout path
+# relative: path under an already checked parent
+# kind:     required file or directory kind
+# ret:      native path or diagnostic
+fun checked(heap: *A.Allocator, root: str, relative: str, kind: fs.Kind) res[str, str] {
+    val full: res[str, A.Error] = path.join(heap, root, relative);
+    if (sel full.err) { ret res[str, str].err{A.message(full.err)}; }
+    val stat: res[fs.Metadata, io.Error] = fs.metadata_link(full.ok);
+    if (sel stat.err)                    { ret res[str, str].err{at(heap, relative, io.kind_name(stat.err.kind))}; }
+    if (stat.ok.kind == fs.KIND_SYMLINK) { ret res[str, str].err{at(heap, relative, "symbolic link not allowed")}; }
+    if (stat.ok.kind != kind) {
+        if (kind == fs.KIND_DIR) { ret res[str, str].err{at(heap, relative, "expected directory")}; }
+        ret res[str, str].err{at(heap, relative, "expected regular file")};
+    }
+    ret res[str, str].ok{full.ok};
+}
+
+# strip trailing separators before checking the checkout itself for a link
+# ---
+# heap: snapshot arena
+# root: path supplied by the caller
+# ret:  checked checkout directory or diagnostic
+pub fun checkout(heap: *A.Allocator, root: str) res[str, str] {
+    if (path.is_empty(root)) { ret res[str, str].err{"expected checkout path"}; }
+    var len:    usize = str_len(root);
+    val anchor: usize = path.root(root).len;
+    for (len > anchor && path.is_separator(root[len - 1])) { len = len - 1; }
+    val dir: res[str, StrError] = str_copy_slice(heap, root, 0, len);
+    if (sel dir.err) { ret res[str, str].err{"cannot allocate checkout path"}; }
+    ret checked(heap, "", dir.ok, fs.KIND_DIR);
+}
+
+# order siblings before processing so even the first diagnostic is repeatable
+# ---
+# a:   left entry
+# b:   right entry
+# ret: byte order of the two names
+fun by_name(a: *Entry, b: *Entry) i64 {
+    ret str_compare(a.name, b.name);
+}
+
+# list a required, nonempty directory without skipping hidden or unknown entries
+# ---
+# heap:     snapshot arena
+# root:     checkout path
+# relative: directory under the checkout
+# ret:      ordered children or diagnostic
+pub fun children(heap: *A.Allocator, root: str, relative: str) res[Vector[Entry], str] {
+    val dir: res[str, str] = checked(heap, root, relative, fs.KIND_DIR);
+    if (sel dir.err) { ret res[Vector[Entry], str].err{dir.err}; }
+    val items: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(heap, dir.ok);
+    if (sel items.err)     { ret res[Vector[Entry], str].err{at(heap, relative, fs.message(items.err))}; }
+    if (items.ok.len == 0) { ret res[Vector[Entry], str].err{at(heap, relative, "empty directory")}; }
+
+    var entries: Vector[Entry] = vector.init[Entry](heap);
+    var i:       usize         = 0;
+    for (i < items.ok.len) {
+        val item: fs.Listed = items.ok.data[i];
+        if (sel item.unspellable) { ret res[Vector[Entry], str].err{at(heap, relative, "invalid entry name")}; }
+        val joined: res[str, StrError] = str_join(heap, relative, "/", item.name);
+        if (sel joined.err) { ret res[Vector[Entry], str].err{"cannot allocate path"}; }
+        val added: res[usize, A.Error] = vector.push[Entry](?entries, Entry{name: item.name, relative: joined.ok});
+        if (sel added.err) { ret res[Vector[Entry], str].err{A.message(added.err)}; }
+        i = i + 1;
+    }
+    sort.sort_by[Entry](entries.data, entries.len, by_name);
+    ret res[Vector[Entry], str].ok{entries};
+}
+
+# preserve source bytes including line endings and reject any lossy str conversion
+# ---
+# heap:     snapshot arena
+# root:     checkout path, empty for a standalone plan
+# relative: regular file under its checked parent
+# ret:      nonempty UTF-8 text or diagnostic
+pub fun read(heap: *A.Allocator, root: str, relative: str) res[str, str] {
+    val file: res[str, str] = checked(heap, root, relative, fs.KIND_FILE);
+    if (sel file.err) { ret file; }
+    val input: res[Vector[u8], fs.FsError] = fs.read_bytes(heap, file.ok);
+    if (sel input.err) { ret res[str, str].err{at(heap, relative, fs.message(input.err))}; }
+    var bytes: Vector[u8] = input.ok;
+    if (bytes.len == 0 || !utf8.validate(bytes.data, bytes.len)) {
+        ret res[str, str].err{at(heap, relative, "expected nonempty UTF-8 text")};
+    }
+    val end: res[usize, A.Error] = vector.push[u8](?bytes, 0);
+    if (sel end.err)                          { ret res[str, str].err{A.message(end.err)}; }
+    if (str_len(bytes.data) != bytes.len - 1) { ret res[str, str].err{at(heap, relative, "embedded NUL")}; }
+    ret res[str, str].ok{bytes.data};
+}
+
+# require canonical positive versions through the plan v1 limit
+test discovery__versions {
+    if (version("v2147483647") != MAX_VERSION)                                                   { ret 1; }
+    if (version("v2147483648") != 0 || version("v01") != 0 || version("v0") != 0)                { ret 2; }
+    if (version("1") != 0 || version("v+1") != 0 || version("v1a") != 0 || version("v1_0") != 0) { ret 3; }
+}

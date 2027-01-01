@@ -42,9 +42,17 @@ env  = "msvc"
 abi  = "aapcs64win"
 
 [artifact.plindex_runner]
+default = true
 kind = "bin"
 entry = "bin/main.mach"
 out = "{project.work}/bin/plindex_runner{artifact.suffix}"
+targets = ["*"]
+
+[artifact.index]
+kind = "static"
+export = true
+entry = "index.mach"
+out = "{project.work}/lib/plindex_runner{artifact.suffix}"
 targets = ["*"]
 
 [profile.debug]
