@@ -10,10 +10,9 @@ With mach 8.30.0 and `plindex` checked out beside this directory:
 mach dep pull .
 mach build .
 mach run . -- discover ../plindex
-mach run . -- plan ../plindex/examples/plan.json ../plindex
 ```
 
-`discover` validates the [directory layout](https://github.com/briar-systems/plindex/blob/main/doc/layout.md) and prints a deterministic inventory. `plan` also checks all nine [Plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) fields and requires a matching workload and implementation. The example selects `impl/c/sum-u32/v1/strict.c` for `edge`.
+`discover` validates the [directory layout](https://github.com/briar-systems/plindex/blob/main/doc/layout.md) and prints a deterministic inventory. `plan` also checks all nine [Plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) fields and requires a matching workload and implementation. Supply your own plan file and the checkout root explicitly, for example `mach run . -- plan /path/to/plan.json ../plindex`. The plan’s location does not determine which index is read.
 
 The dry run supports one thread on `linux-x86_64` with `x86-64-v1` through `x86-64-v4` or `native`. A valid selection does not qualify the host or authorize execution.
 
