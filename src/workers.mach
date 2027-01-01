@@ -1,0 +1,118 @@
+# materialize the reviewed worker sources and record the code that actually runs
+
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use plindex_runner.local.step;
+use std.types.bool.bool;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# common client for interop, native caller otherwise
+#[embed("../drivers/c/u32.c")]
+val C: [_]u8;
+
+# Rust caller with an ordinary module import
+#[embed("../drivers/rust/u32.rs")]
+val RUST: [_]u8;
+
+# mach caller with an ordinary module import
+#[embed("../drivers/mach/u32.mach")]
+val MACH: [_]u8;
+
+# baseline worker target without package downloads
+#[embed("../drivers/mach/mach.toml")]
+val MANIFEST: [_]u8;
+
+# compile in the same optimization unit, optionally disabling kernel inlining
+# ---
+# f:        private evidence directory
+# symbol:   allowlisted kernel
+# isolated: require a surviving call instruction
+fun native(f: *Files, symbol: str, isolated: bool) {
+    if (isolated) {
+        step(f, make(f, "sed '/^uint64_t {}(/i __attribute__((noinline,noipa))' original.c >impl.c", symbol));
+        store(f, "submission.rs", "#[inline(never)]\n", 0);
+        store(f, "worker/src/submission.mach", "#[inline(\"never\")]\n", 0);
+        step(f, "cat original.rs >>submission.rs && cat original.mach >>worker/src/submission.mach");
+    }
+    or {
+        step(f, "cp original.c impl.c && cp original.rs submission.rs && cp original.mach worker/src/submission.mach");
+    }
+    evidence.bytes(f, "template.rs", ?RUST[0], $length_of(RUST), 0);
+    evidence.bytes(f, "template.mach", ?MACH[0], $length_of(MACH), 0);
+    step(f, make(f, "sed 's/PLI_KERNEL/{}/g' template.rs >driver.rs && sed 's/PLI_KERNEL/{}/g' template.mach >worker/src/main.mach", symbol, symbol));
+    step(f, make(f, "timeout -k 2 60 gcc -O3 -std=c11 -march=x86-64 -DKERNEL={} driver.c -o c.bin", symbol));
+    step(f, "timeout -k 2 60 rustc --edition=2021 -C opt-level=3 -C target-cpu=x86-64 -C panic=abort -C codegen-units=1 driver.rs -o rust.bin");
+    step(f, "timeout -k 2 60 mach build worker -a worker -p release >>tools.txt && cp worker/out/linux-x86_64/release/bin/worker mach.bin");
+}
+
+# compile just one client object and cross the C ABI without link-time optimization
+# ---
+# f:      private evidence directory
+# symbol: allowlisted kernel
+fun interop(f: *Files, symbol: str) {
+    step(f, "cp original.c impl.c && cp original.rs submission.rs && cp original.mach worker/src/submission.mach");
+    store(f, "adapter.rs", make(f, "mod submission;\n#[no_mangle]\npub unsafe extern \"C\" fn {}(data: *const u32, n: usize) -> u64 {{\n    submission::{}(std::slice::from_raw_parts(data, n))\n}}\n", symbol, symbol), 0);
+    store(f, "worker/mach.toml", "\n[artifact.adapter]\nkind = \"static\"\nentry = \"adapter.mach\"\nout = \"adapter.a\"\ntargets = [\"linux-x86_64\"]\n", 1);
+    store(f, "worker/src/adapter.mach", make(f, "use worker.submission;\n\n#[symbol(\"{}\")]\npub fun invoke(values: *u32, n: u64) u64 {{\n    ret submission.{}(values, n);\n}}\n", symbol, symbol), 0);
+    step(f, make(f, "timeout -k 2 60 gcc -O3 -std=c11 -march=x86-64 -fno-lto -DINTEROP -DKERNEL={} -c driver.c -o driver.o", symbol));
+    step(f, "timeout -k 2 60 gcc -O3 -std=c11 -march=x86-64 -fno-lto -c impl.c -o c.o");
+    step(f, "timeout -k 2 60 rustc --edition=2021 --crate-type staticlib -C opt-level=3 -C target-cpu=x86-64 -C panic=abort -C codegen-units=1 -C lto=off adapter.rs -o rust.a");
+    step(f, "timeout -k 2 60 mach build worker -a adapter -p release >>tools.txt");
+    step(f, "timeout -k 2 60 gcc -fno-lto driver.o c.o -o c.bin");
+    step(f, "timeout -k 2 60 gcc -fno-lto driver.o rust.a -ldl -lpthread -lm -o rust.bin");
+    step(f, "timeout -k 2 60 gcc -fno-lto driver.o worker/adapter.a -o mach.bin");
+}
+
+# retain the linked caller and any out-of-line kernel in one diffable listing
+# ---
+# f:        private evidence directory
+# lang:     runner-owned basename
+# batch:    linked loop symbol
+# symbol:   allowlisted kernel
+# boundary: reject a missing call in isolated and interop builds
+fun inspect(f: *Files, lang: str, batch: str, symbol: str, boundary: bool) {
+    step(f, make(f, "objdump -d -C {}.bin >{}.full.asm && objdump -d -C --disassemble={} {}.bin >{}.asm", lang, lang, batch, lang, lang));
+    step(f, make(f, "grep -Fq '<{}>:' {}.asm", batch, lang));
+    if (boundary) { step(f, make(f, "grep -E 'call[q]?[[:space:]].*{}' {}.asm >/dev/null", symbol, lang)); }
+    step(f, make(f, "objdump -d -C --no-addresses --no-show-raw-insn {}.bin >{}.listing && sed -n -e '/<{}>:/,/^$/p' -e '/<[^>]*{}[^>]*>:/,/^$/p' {}.listing >{}.txt && rm {}.listing", lang, lang, batch, symbol, lang, lang, lang));
+}
+
+# preserve both equal and different listings, rejecting diff failures
+# ---
+# f: private evidence directory
+# a: left language
+# b: right language
+fun compare(f: *Files, a: str, b: str) {
+    step(f, make(f, "diff -u --label {} --label {} {}.txt {}.txt >{}-{}.diff || test $? -eq 1", a, b, a, b, a, b));
+}
+
+# build all three drivers for exactly one context before any worker runs
+# ---
+# f:       private evidence directory containing original sources and input frames
+# symbol:  allowlisted kernel
+# context: execution boundary
+pub fun build(f: *Files, symbol: str, context: str) {
+    step(f, "uname -srm >host.txt && LC_ALL=C lscpu >>host.txt");
+    step(f, "gcc -v >tools.txt 2>&1 && rustc -vV >>tools.txt && mach --version >>tools.txt && ld --version >>tools.txt && objdump --version >>tools.txt");
+    step(f, "mkdir -p worker/src");
+    evidence.bytes(f, "driver.c", ?C[0], $length_of(C), 0);
+    evidence.bytes(f, "worker/mach.toml", ?MANIFEST[0], $length_of(MANIFEST), 0);
+    val external: bool = str_equals(context, "interop");
+    val isolated: bool = str_equals(context, "isolated");
+    var batch:    str  = "worker.main.pli_batch";
+    if (external) {
+        interop(f, symbol);
+        batch = "pli_batch";
+    }
+    or { native(f, symbol, isolated); }
+    inspect(f, "c", "pli_batch", symbol, isolated || external);
+    inspect(f, "rust", "pli_batch", symbol, isolated || external);
+    inspect(f, "mach", batch, symbol, isolated || external);
+    compare(f, "c", "rust");
+    compare(f, "c", "mach");
+    compare(f, "rust", "mach");
+    step(f, "cp commands.log build.log && sha256sum selection.txt kernel.json spec.md schedule.csv *.c *.rs original.mach worker/mach.toml worker/src/*.mach *.bin *.expected build.log host.txt tools.txt >SHA256SUMS");
+}

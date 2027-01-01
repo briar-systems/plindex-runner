@@ -1,0 +1,99 @@
+# time the supervised process itself, without shell or timeout helper processes
+
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use std.chrono.duration.SECOND;
+use std.chrono.time;
+use fs: std.filesystem;
+use io: std.io.error;
+use std.io.stream;
+use std.process.exec;
+use std.sync.cancel;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.string.str;
+
+# record failed stream closure without replacing an earlier failure
+# ---
+# f:    evidence pass
+# file: stream owned by the parent
+fun close(f: *Files, file: *stream.File) {
+    val closed: err[io.Error] = stream.close(file);
+    if (sel closed.err && f.failed == nil) { f.failed = "cannot close process stream"; }
+}
+
+# time all worker execution and output, excluding parent file setup and validation
+# ---
+# f:    evidence pass
+# exe:  allowlisted worker name relative to the evidence directory
+# name: filename stem for raw output and duration
+pub fun whole(f: *Files, exe: str, name: str) {
+    store(f, "commands.log", make(f, "{} end-to-end <batch.bin >{}.out\n", exe, name), 1);
+    if (f.failed != nil) { ret; }
+    val opened: res[stream.File, io.Error] = fs.open(make(f, "{}/batch.bin", f.dir));
+    if (sel opened.err) {
+        f.failed = "cannot open input";
+        ret;
+    }
+    var input: stream.File = opened.ok;
+    fin { close(f, ?input); }
+    val created: res[stream.File, io.Error] = fs.create(make(f, "{}/{}.out", f.dir, name), 384);
+    if (sel created.err) {
+        f.failed = "cannot open output";
+        ret;
+    }
+    var output: stream.File = created.ok;
+    fin { close(f, ?output); }
+
+    var options: exec.SpawnOptions = exec.spawn_options();
+    options.cwd     = f.dir;
+    options.stdin   = input.handle.value;
+    options.stdout  = output.handle.value;
+    options.grouped = 1;
+    var args: [3]str            = [3]str{exe, "end-to-end", nil};
+    val now:  time.InstantClock = time.instant();
+    if (sel now.err) {
+        f.failed = "clock unavailable";
+        ret;
+    }
+    var scope: cancel.Scope;
+    val made:  cancel.Operation = cancel.make_root(?scope, opt[time.Instant].some{time.instant_add(now.ok, 60 * SECOND)});
+    if (sel made.err) {
+        f.failed = "cannot create process deadline";
+        ret;
+    }
+    fin { cancel.dnit_wait(?scope); }
+
+    val start: time.InstantClock = time.instant();
+    if (sel start.err) {
+        f.failed = "cannot start process timer";
+        ret;
+    }
+    val child: res[exec.Child, exec.Error] = exec.spawn_with_options(exe, ?args[0], exec.Environment.inherit{}, options);
+    if (sel child.err) {
+        f.failed = exec.message(child.err);
+        ret;
+    }
+    val ended: res[exec.Supervised, exec.Error] = exec.wait_within(child.ok, ?scope);
+    val ns:    time.Elapsed                     = time.elapsed(start.ok);
+    if (sel ended.err) {
+        val retained: exec.Child = exec.retained(ended.err);
+        if (retained.pid > 0) {
+            exec.kill_group(retained);
+            exec.wait(retained);
+        }
+        f.failed = exec.message(ended.err);
+        ret;
+    }
+    if (ended.ok.terminated || !exec.exited(ended.ok.status) || exec.code(ended.ok.status) != 0) {
+        f.failed = "end-to-end worker failed or timed out";
+        ret;
+    }
+    if (sel ns.err) {
+        f.failed = "cannot read process timer";
+        ret;
+    }
+    store(f, make(f, "{}.ns", name), make(f, "{}\n", ns.ok), 0);
+}

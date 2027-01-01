@@ -1,0 +1,212 @@
+# one complete, unqualified comparison under one execution boundary
+
+use plindex_runner.analysis.ROUNDS;
+use plindex_runner.counters;
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use plindex_runner.index;
+use plindex_runner.launch;
+use plindex_runner.local.step;
+use plindex_runner.metadata;
+use plindex_runner.rounds;
+use plindex_runner.tree;
+use plindex_runner.workers;
+use plindex_runner.workload;
+use A: std.allocator;
+use std.collections.sort;
+use fs: std.filesystem;
+use io: std.io.error;
+use std.rand;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+
+# stable file and display order, independent of sampling order
+val LANGS: [3]str = [3]str{"c", "rust", "mach"};
+
+# narrow projection for the optional local site preview, never a publication
+val HEADER: str = "protocol\tkernel\tgoal\tcontext\tlanguage\tcalls\twidth\tmedian_ns\tmin_ns\tmax_ns\tcycles\tinstructions\tbranches\tbranch_misses\tcache_references\tcache_misses\tcontext_switches\tcpu_migrations\tref_cycles\tsamples_ns\n";
+
+# precommitted sample order, with each permutation used twice
+# ---
+# ret: language indices by round and slot
+fun schedule() [ROUNDS][3]usize {
+    var rng:   rand.Rng = rand.seed(0x706c696e646578, 0x753332, 0x6f72646572, 1);
+    var perms: [ROUNDS]usize;
+    var i:     usize;
+    for (i < ROUNDS) {
+        perms[i] = i % 6;
+        i        = i + 1;
+    }
+    rand.shuffle[usize](?rng, ?perms[0], ROUNDS);
+    var order: [ROUNDS][3]usize;
+    i = 0;
+    for (i < ROUNDS) {
+        var slot: usize;
+        for (slot < 3) {
+            order[i][slot] = (perms[i] + slot * (1 + perms[i] / 3)) % 3;
+            slot           = slot + 1;
+        }
+        i = i + 1;
+    }
+    ret order;
+}
+
+# require byte-exact worker output before admitting any timing
+# ---
+# f:        private evidence directory
+# lang:     worker basename
+# name:     input frame stem
+# expected: independently computed output
+fun verify(f: *Files, lang: str, name: str, expected: str) {
+    val out: str = make(f, "{}-{}.verify", lang, name);
+    step(f, make(f, "timeout -k 2 60 ./{}.bin verify <{}.bin >{}", lang, name, out));
+    evidence.expect(f, out, expected);
+}
+
+# launch one fresh worker and verify all its returns outside the measured interval
+# ---
+# f:        private evidence directory
+# lang:     worker basename
+# round:    one-based round index
+# expected: independently computed output
+# whole:    include the complete process lifetime
+# ret:      batch nanoseconds, zero on failure
+fun sample(f: *Files, lang: str, round: usize, expected: str, whole: bool) i64 {
+    val name: str = make(f, "{}-{}", round, lang);
+    if (whole) { launch.whole(f, make(f, "./{}.bin", lang), name); }
+    or         { step(f, make(f, "timeout -k 2 60 ./{}.bin sample <batch.bin >{}.out 2>{}.ns", lang, name, name)); }
+    evidence.expect(f, make(f, "{}.out", name), expected);
+    ret rounds.sample(f, make(f, "{}.ns", name));
+}
+
+# run the full verification gate, then timing, then secondary observations
+# ---
+# f:       private evidence directory with staged original sources
+# spec:    validated task and fixtures
+# symbol:  allowlisted operation
+# goal:    implementation goal
+# context: execution boundary
+# ret:     readable report or first diagnostic
+fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str) res[str, str] {
+    val whole: bool             = str_equals(context, "end-to-end");
+    val order: [ROUNDS][3]usize = schedule();
+    store(f, "schedule.csv", "round,first,second,third\n", 0);
+    var i: usize;
+    for (i < ROUNDS) {
+        store(f, "schedule.csv", make(f, "{},{},{},{}\n", i + 1, LANGS[order[i][0]], LANGS[order[i][1]], LANGS[order[i][2]]), 1);
+        i = i + 1;
+    }
+    val fixtures: str = workload.fixtures(f, symbol, spec.metadata);
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    val expected: str = workload.batch(f, symbol);
+    workers.build(f, symbol, context);
+    i = 0;
+    for (i < 3 && f.failed == nil) {
+        verify(f, LANGS[i], "fixtures", fixtures);
+        verify(f, LANGS[i], "batch", expected);
+        i = i + 1;
+    }
+
+    var times: [3][ROUNDS]i64;
+    i = 0;
+    for (i < ROUNDS && f.failed == nil) {
+        var slot: usize;
+        for (slot < 3 && f.failed == nil) {
+            val id: usize = order[i][slot];
+            times[id][i] = sample(f, LANGS[id], i + 1, expected, whole);
+            slot         = slot + 1;
+        }
+        i = i + 1;
+    }
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+
+    var report: str = make(f, "UNQUALIFIED lab-u32-v1 | {} v1 | {} | {} | {} rounds | {} x {} u32\n", spec.id, goal, context, ROUNDS, workload.CALLS, workload.WIDTH);
+    var table:  str = HEADER;
+    i = 0;
+    for (i < 3 && f.failed == nil) {
+        val lang:    str   = LANGS[i];
+        val events:  str   = counters.capture(f, lang, make(f, "./{}.bin", lang), expected, whole);
+        var samples: str   = make(f, "{}", times[i][0]);
+        var j:       usize = 1;
+        for (j < ROUNDS) {
+            samples = make(f, "{},{}", samples, times[i][j]);
+            j       = j + 1;
+        }
+        var ordered: [ROUNDS]i64 = times[i];
+        sort.sort[i64](?ordered[0], ROUNDS);
+        val median: i64 = (ordered[ROUNDS / 2 - 1] + ordered[ROUNDS / 2]) / 2;
+        val row:    str = make(f, "lab-u32-v1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", spec.id, goal, context, lang, workload.CALLS, workload.WIDTH, median, ordered[0], ordered[ROUNDS - 1], events, samples);
+        table  = make(f, "{}{}", table, row);
+        report = make(f, "{}{}\t{} ns/batch median [{}..{}]\n", report, lang, median, ordered[0], ordered[ROUNDS - 1]);
+        i      = i + 1;
+    }
+    step(f, "sha256sum -c --quiet SHA256SUMS");
+    report = make(f, "{}Samples and separate counter passes: {}/lab.tsv", report, f.dir);
+    store(f, "lab.tsv", table, 0);
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    ret res[str, str].ok{report};
+}
+
+# require the full reviewed cohort and a fresh directory before invoking tools
+# ---
+# heap:     command arena
+# snapshot: discovered source tree
+# kernel:   version one u32 operation
+# goal:     common implementation goal
+# dir:      new private directory
+# context:  execution boundary
+# ret:      completed report or diagnostic
+pub fun reviewed(heap: *A.Allocator, snapshot: *index.Snapshot, kernel: str, goal: str, dir: str, context: str) res[str, str] {
+    $if ($mach.build.sys != $mach.sys.linux || $mach.build.arch != $mach.arch.x86_64) {
+        ret res[str, str].err{"lab requires Linux x86-64"};
+    }
+    if (!str_equals(context, "native") && !str_equals(context, "isolated") && !str_equals(context, "interop") && !str_equals(context, "end-to-end")) {
+        ret res[str, str].err{"expected native, isolated, interop or end-to-end"};
+    }
+    val symbol: str           = metadata.u32_symbol(kernel, 1);
+    val spec:   *index.Kernel = index.revision(snapshot, kernel, 1);
+    if (symbol == nil || spec == nil || !index.is_goal(goal)) { ret res[str, str].err{"unsupported kernel v1 or goal"}; }
+    val c:    *index.Implementation = index.find(snapshot, "c", kernel, 1, goal);
+    val rust: *index.Implementation = index.find(snapshot, "rust", kernel, 1, goal);
+    val m:    *index.Implementation = index.find(snapshot, "mach", kernel, 1, goal);
+    if (c == nil || rust == nil || m == nil || !str_ends_with(c.source, ".c") || !str_ends_with(rust.source, ".rs") || !str_ends_with(m.source, ".mach")) {
+        ret res[str, str].err{"need reviewed C, Rust and mach sources for this goal"};
+    }
+    val created: err[io.Error] = fs.create_dir(dir, 448);
+    if (sel created.err) { ret res[str, str].err{tree.at(heap, dir, io.kind_name(created.err.kind))}; }
+    var f: Files = Files{heap: heap, dir: dir};
+    store(?f, "selection.txt", make(?f, "unqualified lab-u32-v1\n{}\n{}\n{}\n{}\n{}\n{}\n", context, goal, spec.spec, c.source, rust.source, m.source), 0);
+    store(?f, "kernel.json", spec.json, 0);
+    store(?f, "spec.md", spec.contract, 0);
+    store(?f, "original.c", c.code, 0);
+    store(?f, "original.rs", rust.code, 0);
+    store(?f, "original.mach", m.code, 0);
+    ret measure(?f, spec, symbol, goal, context);
+}
+
+# all six orders occur twice and no round repeats a language
+test schedule__permutations {
+    val order:  [ROUNDS][3]usize = schedule();
+    var counts: [3][3]usize;
+    var i:      usize;
+    for (i < ROUNDS) {
+        val a: usize = order[i][0];
+        val b: usize = order[i][1];
+        val c: usize = order[i][2];
+        if (a >= 3 || b >= 3 || c >= 3 || a == b || a == c || b == c) { ret 1; }
+        counts[a][b] = counts[a][b] + 1;
+        i            = i + 1;
+    }
+    i = 0;
+    for (i < 3) {
+        if (counts[i][(i + 1) % 3] != 2 || counts[i][(i + 2) % 3] != 2) { ret 2; }
+        i = i + 1;
+    }
+}
