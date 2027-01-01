@@ -292,28 +292,50 @@ fun payload(heap: *A.Allocator, value: *Value) bool {
     ret 1;
 }
 
-# verify the exact unsigned sum for sum-u32 v1
+# select a trusted ABI symbol only for a known input contract
 # ---
-# w:   reference case with both input and expected fields present
-# ret: success or a diagnostic distinguishing bad input from a wrong result
-fun check_sum(w: *Workload) err[str] {
-    if (!J.value_is_array(w.input) || J.value_count(w.input) > 0xffffffff) { ret err[str].err{"invalid sum-u32 input"}; }
+# id:      kernel identifier
+# version: specification revision
+# ret:     literal entry point or nil for an unsupported revision
+pub fun u32_symbol(id: str, version: i64) str {
+    if (version != 1)                             { ret nil; }
+    if (str_equals(id, "sum-u32"))                { ret "sum_u32"; }
+    if (str_equals(id, "count-nonzero-u32"))      { ret "count_nonzero_u32"; }
+    if (str_equals(id, "linear-search-zero-u32")) { ret "linear_search_zero_u32"; }
+    ret nil;
+}
 
-    # at most 2^32 - 1 terms of at most 2^32 - 1 fit in u64
-    var sum: u64;
-    var i:   usize;
-    for (i < J.value_count(w.input)) {
+# compute references while checking every term, even after a search hit
+# ---
+# symbol: known u32 operation
+# w:      reference case with input and expected fields present
+# ret:    success or an input or result diagnostic
+fun check_u32(symbol: str, w: *Workload) err[str] {
+    if (!J.value_is_array(w.input) || J.value_count(w.input) > 0xffffffff) { ret err[str].err{"invalid u32 input"}; }
+    val len:   usize = J.value_count(w.input);
+    var sum:   u64;
+    var count: usize;
+    var first: usize = len;
+    var i:     usize;
+    for (i < len) {
         val item: opt[*Value] = J.value_get(w.input, i);
-        if (sel item.none) { ret err[str].err{"missing sum-u32 term"}; }
+        if (sel item.none) { ret err[str].err{"missing u32 term"}; }
         val term: *Value = item.some;
-        if (!J.value_is_number(term) || J.value_is_float(term)) { ret err[str].err{"expected integer sum-u32 term"}; }
+        if (!J.value_is_number(term) || J.value_is_float(term)) { ret err[str].err{"expected integer u32 term"}; }
         val n: i64 = J.value_number(term);
-        if (n < 0 || n > 0xffffffff) { ret err[str].err{"sum-u32 term out of range"}; }
+        if (n < 0 || n > 0xffffffff) { ret err[str].err{"u32 term out of range"}; }
         sum = sum + n::u64;
-        i   = i + 1;
+        if (n != 0)       { count = count + 1; }
+        or (first == len) { first = i; }
+        i = i + 1;
     }
-    if (!J.value_is_number(w.expected) || J.value_is_float(w.expected) || J.value_number(w.expected) != sum) {
-        ret err[str].err{"incorrect sum-u32 result"};
+    var result: u64;
+    if (str_equals(symbol, "sum_u32"))                { result = sum; }
+    or (str_equals(symbol, "count_nonzero_u32"))      { result = count; }
+    or (str_equals(symbol, "linear_search_zero_u32")) { result = first; }
+    or                                                { ret err[str].err{"missing u32 oracle"}; }
+    if (!J.value_is_number(w.expected) || J.value_is_float(w.expected) || J.value_number(w.expected) < 0 || J.value_number(w.expected)::u64 != result) {
+        ret err[str].err{"incorrect u32 result"};
     }
     ret err[str].ok{};
 }
@@ -332,8 +354,8 @@ pub fun kernel(heap: *A.Allocator, id: str, version: i64, data: *Value) err[str]
     if (J.value_number(spec.schema) != 1)          { ret err[str].err{"expected kernel schema 1"}; }
     val task: bool = str_equals(spec.kind, "task");
     if (!task && !str_equals(spec.kind, "algorithm")) { ret err[str].err{"unknown kernel kind"}; }
-    val sum: bool = str_equals(id, "sum-u32") && version == 1;
-    if (sum && !task) { ret err[str].err{"sum-u32 v1 must be a task"}; }
+    val symbol: str = u32_symbol(id, version);
+    if (symbol != nil && task == str_equals(symbol, "linear_search_zero_u32")) { ret err[str].err{"incorrect u32 kernel kind"}; }
 
     if (!J.value_is_array(spec.categories) || J.value_count(spec.categories) == 0) { ret err[str].err{"expected nonempty categories array"}; }
     var categories: set.Set[str] = set.init[str](heap);
@@ -355,8 +377,8 @@ pub fun kernel(heap: *A.Allocator, id: str, version: i64, data: *Value) err[str]
         var w: Workload;
         if (!fields[Workload](heap, item.some, ?w))      { ret err[str].err{"invalid workload fields"}; }
         if (!identifier(w.id) || !add(?workloads, w.id)) { ret err[str].err{"invalid or duplicate workload ID"}; }
-        if (sum) {
-            val checked: err[str] = check_sum(?w);
+        if (symbol != nil) {
+            val checked: err[str] = check_u32(symbol, ?w);
             if (sel checked.err) { ret checked; }
         }
         or (!payload(heap, w.input) || !payload(heap, w.expected)) { ret err[str].err{"invalid workload string or duplicate JSON field"}; }
@@ -447,4 +469,42 @@ test kernel__versioned_sum {
     if (sel future.err) { ret 6; }
     val generic: err[str] = kernel(?heap, "other", 1, root);
     if (sel generic.err) { ret 7; }
+}
+
+# distinguish the first hit from the nonzero count and validate the tail
+test kernel__u32_references {
+    var buf:   [16384]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 1; }
+    val src: str                        = "[ [7,0,0,9], [0,-1], 1, 2, 0 ]";
+    var doc: res[J.Document, JsonError] = parse(src, str_len(src), ?heap);
+    if (sel doc.err) { ret 2; }
+    val root:   *Value = J.document_root(?doc.ok);
+    val search: str    = u32_symbol("linear-search-zero-u32", 1);
+    val count:  str    = u32_symbol("count-nonzero-u32", 1);
+    if (search == nil || count == nil || u32_symbol("linear-search-zero-u32", 2) != nil) { ret 3; }
+    var parts: [5]*Value;
+    var i:     usize;
+    for (i < 5) {
+        val part: opt[*Value] = J.value_get(root, i);
+        if (sel part.none) { ret 9; }
+        parts[i] = part.some;
+        i        = i + 1;
+    }
+    var w:     Workload = Workload{input: parts[0], expected: parts[2]};
+    val hit:   err[str] = check_u32(search, ?w);
+    val wrong: err[str] = check_u32(count, ?w);
+    if (sel hit.err)  { ret 4; }
+    if (sel wrong.ok) { ret 5; }
+    w.expected = parts[3];
+    val valid: err[str] = check_u32(count, ?w);
+    val later: err[str] = check_u32(search, ?w);
+    if (sel valid.err) { ret 6; }
+    if (sel later.ok)  { ret 7; }
+    w.input    = parts[1];
+    w.expected = parts[4];
+    val tail: err[str] = check_u32(search, ?w);
+    if (sel tail.ok) { ret 8; }
 }

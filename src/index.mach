@@ -44,11 +44,15 @@ pub rec Language {
 # version:  positive revision number
 # spec:     slash-separated relative path to spec.md
 # metadata: validated kernel.json root
+# json:     original kernel.json bytes
+# contract: original spec.md bytes
 pub rec Kernel {
     id:       str;
     version:  i64;
     spec:     str;
     metadata: *Value;
+    json:     str;
+    contract: str;
 }
 
 # one source for a selectable goal
@@ -94,10 +98,12 @@ rec Builder {
 # ---
 # b:    discovery state
 # file: relative metadata path
+# raw:  optional original text destination
 # ret:  document root or path-qualified diagnostic
-fun read_json(b: *Builder, file: str) res[*Value, str] {
+fun read_json(b: *Builder, file: str, raw: *str) res[*Value, str] {
     val text: res[str, str] = tree.read(b.heap, b.root, file);
     if (sel text.err) { ret res[*Value, str].err{text.err}; }
+    if (raw != nil)   { @raw = text.ok; }
     val data: res[*Value, str] = document.decode(b.heap, text.ok);
     if (sel data.err) { ret res[*Value, str].err{tree.at(b.heap, file, data.err)}; }
     ret data;
@@ -116,7 +122,8 @@ fun add_spec(b: *Builder, id: str, version: i64, dir: str, files: Vector[Entry])
         ret err[str].err{tree.at(b.heap, dir, "expected exactly kernel.json and spec.md")};
     }
     val file: str              = files.data[0].relative;
-    val data: res[*Value, str] = read_json(b, file);
+    var raw:  str;
+    val data: res[*Value, str] = read_json(b, file, ?raw);
     if (sel data.err) { ret err[str].err{data.err}; }
     val valid: err[str] = metadata.kernel(b.heap, id, version, data.ok);
     if (sel valid.err) { ret err[str].err{tree.at(b.heap, file, valid.err)}; }
@@ -124,7 +131,7 @@ fun add_spec(b: *Builder, id: str, version: i64, dir: str, files: Vector[Entry])
     val spec: str           = files.data[1].relative;
     val text: res[str, str] = tree.read(b.heap, b.root, spec);
     if (sel text.err) { ret err[str].err{text.err}; }
-    val row:   Kernel              = Kernel{id: id, version: version, spec: spec, metadata: data.ok};
+    val row:   Kernel              = Kernel{id: id, version: version, spec: spec, metadata: data.ok, json: raw, contract: text.ok};
     val added: res[usize, A.Error] = vector.push[Kernel](?b.snapshot.kernels, row);
     if (sel added.err) { ret err[str].err{A.message(added.err)}; }
     ret err[str].ok{};
@@ -256,7 +263,7 @@ fun add_language(b: *Builder, dir: Entry) err[str] {
     if (i == entries.ok.len) { ret err[str].err{tree.at(b.heap, dir.relative, "missing language.json")}; }
     val profile: usize            = i;
     val file:    str              = entries.ok.data[profile].relative;
-    val data:    res[*Value, str] = read_json(b, file);
+    val data:    res[*Value, str] = read_json(b, file, nil);
     if (sel data.err) { ret err[str].err{data.err}; }
     val extension: res[str, str] = metadata.language(b.heap, data.ok);
     if (sel extension.err) { ret err[str].err{tree.at(b.heap, file, extension.err)}; }
