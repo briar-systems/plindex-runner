@@ -70,7 +70,7 @@ fun fixtures(heap: *A.Allocator, data: *Value) res[str, str] {
 # ---
 # f:       private directory and first failure
 # command: runner literals with only allowlisted symbols and generated names
-fun step(f: *Files, command: str) {
+pub fun step(f: *Files, command: str) {
     val line: str = make(f, "( {} ) 2>>diagnostics.log\n", command);
     store(f, "commands.log", line, 1);
     if (f.failed != nil) { ret; }

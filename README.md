@@ -18,6 +18,8 @@ The dry run supports one thread on `linux-x86_64` with `x86-64-v1` through `x86-
 
 ## Reviewed local runs
 
+For the [native lab](doc/lab.md), review the sources first. On Linux x86-64 use `mach run . -- lab --reviewed ../plindex sum-u32 strict out/my-run` for C, Rust and mach. Append `isolated`, `interop` or `end-to-end` to select another boundary. The lab records linked assembly, every sample and [separate hardware counter passes](doc/counters.md). **No sandbox, no qualified results.**
+
 On Linux x86-64, the separate [local workflow](doc/local.md) can build and verify reviewed C and Rust pairs, collect unqualified measurements and replay the raw evidence. **No sandbox. Never run untrusted code.** See the [shared driver](doc/u32.md) and [analysis method](doc/analysis.md).
 
 Exit status is `0` on success, `1` for invalid data, execution or I/O failure and `2` for incorrect usage. Run `mach test .` for unit tests. See the [lab design](doc/index.md) for the planned measurement process.

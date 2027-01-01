@@ -1,0 +1,180 @@
+# materialize the input once in the controller, never in the hot loop
+
+use J: json.value;
+use json.value.Value;
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.metadata;
+use A: std.allocator;
+use std.rand;
+use std.types.bool.bool;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# independent arrays per lab-u32-v1 sample
+pub val CALLS: usize = 64;
+
+# elements in each generated row
+pub val WIDTH: usize = 65536;
+
+# check by scanning backwards, including after a match
+# ---
+# symbol: reviewed operation
+# data:   start of row
+# n:      logical element count
+# ret:    exact result
+fun reference(symbol: str, data: *u32, n: usize) u64 {
+    val sum:    bool = str_equals(symbol, "sum_u32");
+    val count:  bool = str_equals(symbol, "count_nonzero_u32");
+    var result: u64  = n::u64;
+    if (sum) { result = 0; }
+    for (n != 0) {
+        n = n - 1;
+        if (sum) { result = result + data[n]::u64; }
+        or (data[n] == 0) {
+            if (count) { result = result - 1; }
+            or         { result = n::u64; }
+        }
+    }
+    ret result;
+}
+
+# build a bounded little-endian frame on the reviewed Linux x86-64 host
+# ---
+# f:     evidence directory
+# count: rows
+# width: words of storage per row
+# ret:   header followed by lengths and zero-padded rows, or nil on failure
+fun frame(f: *Files, count: usize, width: usize) *u32 {
+    if (count == 0 || count > 256 || width == 0 || width > WIDTH) {
+        f.failed = "fixture set exceeds lab-u32-v1 limits";
+        ret nil;
+    }
+    val words: res[*u32, A.Error] = A.zallocate[u32](f.heap, 2 + count * (1 + width));
+    if (sel words.err) {
+        f.failed = A.message(words.err);
+        ret nil;
+    }
+    words.ok[0] = count::u32;
+    words.ok[1] = width::u32;
+    ret words.ok;
+}
+
+# keep exact binary input and independently computed output
+# ---
+# f:        evidence directory
+# name:     fixture or batch prefix
+# p:        complete frame
+# expected: one decimal result per row
+fun save(f: *Files, name: str, p: *u32, expected: str) {
+    val n: usize = 2 + p[0]::usize * (1 + p[1]::usize);
+    evidence.bytes(f, make(f, "{}.bin", name), p::*u8, n * 4, 0);
+    evidence.store(f, make(f, "{}.expected", name), expected, 0);
+}
+
+# encode all correctness cases from the validated public contract
+# ---
+# f:      evidence directory
+# symbol: reviewed operation
+# data:   validated kernel metadata
+# ret:    canonical stdout
+pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
+    val cases: *Value = metadata.member(f.heap, data, "workloads");
+    if (cases == nil) {
+        f.failed = "missing fixtures";
+        ret "";
+    }
+    val count: usize = J.value_count(cases);
+    var width: usize = 1;
+    var i:     usize;
+    for (i < count) {
+        val item: opt[*Value] = J.value_get(cases, i);
+        if (sel item.none) {
+            f.failed = "missing case";
+            ret "";
+        }
+        val n: usize = J.value_count(metadata.member(f.heap, item.some, "input"));
+        if (n > width) { width = n; }
+        i = i + 1;
+    }
+    val p: *u32 = frame(f, count, width);
+    if (p == nil) { ret ""; }
+    var expected: str = "";
+    i = 0;
+    for (i < count) {
+        val item: opt[*Value] = J.value_get(cases, i);
+        if (sel item.none) {
+            f.failed = "missing case";
+            ret "";
+        }
+        val input: *Value = metadata.member(f.heap, item.some, "input");
+        val n:     usize  = J.value_count(input);
+        val row:   *u32   = ?p[2 + count + i * width];
+        p[2 + i] = n::u32;
+        var j: usize;
+        for (j < n) {
+            val term: opt[*Value] = J.value_get(input, j);
+            if (sel term.none) {
+                f.failed = "missing term";
+                ret "";
+            }
+            row[j] = J.value_number(term.some)::u32;
+            j      = j + 1;
+        }
+        val answer: u64 = reference(symbol, row, n);
+        if (answer != J.value_number(metadata.member(f.heap, item.some, "expected"))::u64) {
+            f.failed = "reverse oracle disagrees with fixture";
+            ret "";
+        }
+        expected = make(f, "{}{}\n", expected, answer);
+        i        = i + 1;
+    }
+    save(f, "fixtures", p, expected);
+    ret expected;
+}
+
+# generate distinct rows with a reproducible distribution of zero positions
+# ---
+# f:      evidence directory
+# symbol: reviewed operation
+# ret:    canonical stdout
+pub fun batch(f: *Files, symbol: str) str {
+    val p: *u32 = frame(f, CALLS, WIDTH);
+    if (p == nil) { ret ""; }
+    val count:    bool     = str_equals(symbol, "count_nonzero_u32");
+    val search:   bool     = str_equals(symbol, "linear_search_zero_u32");
+    var rng:      rand.Rng = rand.seed(0x706c696e646578, 0x753332, 0x6261746368, 1);
+    var expected: str      = "";
+    var i:        usize;
+    for (i < CALLS) {
+        val row: *u32 = ?p[2 + CALLS + i * WIDTH];
+        p[2 + i] = WIDTH::u32;
+        var j: usize;
+        for (j < WIDTH) {
+            val bits:  u64 = rand.next(?rng);
+            var value: u32 = (bits >> 32)::u32;
+            if (count && (bits & 1) == 0) { value = 0; }
+            if (search && value == 0)     { value = 1; }
+            row[j] = value;
+            j      = j + 1;
+        }
+        if (search && i % 4 != 0) { row[rand.range_u64(?rng, 0, WIDTH)::usize] = 0; }
+        expected = make(f, "{}{}\n", expected, reference(symbol, row, WIDTH));
+        i        = i + 1;
+    }
+    save(f, "batch", p, expected);
+    ret expected;
+}
+
+# edge behavior is independent of the submissions
+test workload__reverse {
+    var a: [4]u32 = [4]u32{0xffffffff, 0, 4, 0};
+    if (reference("sum_u32", ?a[0], 4) != 4294967299)       { ret 1; }
+    if (reference("count_nonzero_u32", ?a[0], 4) != 2)      { ret 2; }
+    if (reference("linear_search_zero_u32", ?a[0], 4) != 1) { ret 3; }
+    if (reference("linear_search_zero_u32", nil, 0) != 0)   { ret 4; }
+}

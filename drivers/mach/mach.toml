@@ -1,0 +1,35 @@
+[project]
+id = "worker"
+version = "0.1.0"
+mach = "^8.30.0"
+src = "src"
+work = "out/{target.name}/{profile.name}"
+
+[target.linux-x86_64]
+arch = "x86_64"
+sys  = "linux"
+abi  = "sysv64"
+env  = "gnu"
+isa  = "x86-64"
+
+[artifact.worker]
+default = true
+kind = "bin"
+entry = "main.mach"
+out = "{project.work}/bin/worker"
+targets = ["linux-x86_64"]
+link = ["c"]
+
+[profile.release]
+default = true
+optimize = true
+debug = false
+symbols = true
+simd = "scalarize"
+
+[link.c]
+source = "system"
+name = "c"
+sys = ["linux"]
+arch = ["x86_64"]
+abi = ["sysv64"]

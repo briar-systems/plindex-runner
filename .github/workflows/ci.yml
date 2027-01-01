@@ -32,6 +32,8 @@ jobs:
         run: |
           for symbol in sum_u32 count_nonzero_u32 linear_search_zero_u32; do
             gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -DKERNEL="$symbol" -DCALLS=256 harness/u32.c
+            gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -DKERNEL="$symbol" -DINTEROP drivers/c/u32.c
           done
+          mach fmt --check drivers/mach/u32.mach
       - run: mach build .
       - run: mach test . --all
