@@ -1,0 +1,113 @@
+# edition 1 uses only integer millipoints and never substitutes zero for missing evidence
+
+use std.types.option.opt;
+use std.types.size.usize;
+
+# a cell's frozen mapping from observation to points
+# ---
+# lower:    smaller cost is better
+# higher:   larger quantity is better
+# coverage: number passed out of a required total
+pub tag Rule: u8 {
+    lower;
+    higher;
+    coverage;
+}
+
+# round nonnegative ratios to nearest with ties up
+# ---
+# n:   numerator after scaling
+# d:   positive denominator
+# ret: nearest integer
+fun rounded(n: u128, d: u128) u64 {
+    ret ((n + d / 2) / d)::u64;
+}
+
+# normalize a single observation, widening before both addition and scaling
+# ---
+# rule:   direction or coverage
+# anchor: frozen reference in the same units or number required
+# value:  observed quantity or number passed
+# ret:    millipoints or none for an invalid reference or coverage
+pub fun cell(rule: Rule, anchor: u64, value: u64) opt[u64] {
+    if (anchor == 0) { ret opt[u64].none{}; }
+    val r: u128 = anchor::u128;
+    val x: u128 = value::u128;
+    if (sel rule.coverage) {
+        if (value > anchor) { ret opt[u64].none{}; }
+        ret opt[u64].some{rounded(1_000_000 * x, r)};
+    }
+    if (sel rule.lower) { ret opt[u64].some{rounded(1_000_000 * r, r + x)}; }
+    ret opt[u64].some{rounded(1_000_000 * x, r + x)};
+}
+
+# one language's contribution to a dimension
+# ---
+# sum:     total of already rounded cell scores
+# present: number of scored cells
+pub rec Total {
+    sum:     u128;
+    present: usize;
+}
+
+# accumulate a required cell without discarding evidence of partial coverage
+# ---
+# total: one language and dimension
+# score: millipoints if available
+pub fun add(total: *Total, score: opt[u64]) {
+    if (sel score.none) { ret; }
+    total.sum     = total.sum + score.some::u128;
+    total.present = total.present + 1;
+}
+
+# average only a complete set of required cells
+# ---
+# total:    observed scores
+# required: shared number of cells in this dimension
+# ret:      dimension millipoints or none
+pub fun mean(total: Total, required: usize) opt[u64] {
+    if (required == 0 || total.present != required) { ret opt[u64].none{}; }
+    ret opt[u64].some{rounded(total.sum, required::u128)};
+}
+
+# compute balanced-v1 without redistributing any missing weight
+# ---
+# runtime: batch time dimension
+# build:   clean build time dimension
+# memory:  peak resident bytes dimension
+# ret:     overall millipoints or none
+pub fun balanced(runtime: opt[u64], build: opt[u64], memory: opt[u64]) opt[u64] {
+    if (sel runtime.none) { ret opt[u64].none{}; }
+    if (sel build.none)   { ret opt[u64].none{}; }
+    if (sel memory.none)  { ret opt[u64].none{}; }
+    ret opt[u64].some{rounded(2 * runtime.some::u128 + build.some::u128 + memory.some::u128, 4)};
+}
+
+# rank only eligible peers, leaving shared places intact
+# ---
+# scores: one cell, dimension or overall column across the same scope
+# count:  number of languages
+# points: eligible score in this column
+# ret:    one plus the number of strictly higher scores
+pub fun rank(scores: *opt[u64], count: usize, points: u64) usize {
+    var place: usize = 1;
+    var i:     usize;
+    for (i < count) {
+        if (sel scores[i].some && scores[i].some > points) { place = place + 1; }
+        i = i + 1;
+    }
+    ret place;
+}
+
+test cell__widening_rounding_and_coverage {
+    val parity: opt[u64] = cell(Rule.lower{}, ~0u64, ~0u64);
+    if (!(sel parity.some && parity.some == 500000)) { ret 1; }
+    val benefit: opt[u64] = cell(Rule.higher{}, 1, ~0u64);
+    if (!(sel benefit.some && benefit.some == 1000000)) { ret 2; }
+    val half: opt[u64] = cell(Rule.coverage{}, 2000000, 1);
+    if (!(sel half.some && half.some == 1)) { ret 3; }
+    val invalid: opt[u64] = cell(Rule.coverage{}, 3, 4);
+    if (sel invalid.some) { ret 4; }
+    val no_anchor: opt[u64] = cell(Rule.lower{}, 0, 0);
+    if (sel no_anchor.some) { ret 5; }
+}
