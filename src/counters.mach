@@ -1,0 +1,211 @@
+# optional Linux perf passes, separate from all timed launches
+
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.local.step;
+use plindex_runner.tree;
+use std.types.bool.bool;
+use std.types.char.char_is_digit;
+use std.types.char.char_is_space;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_view;
+use std.types.view.View;
+use std.types.view.view;
+use std.types.view.view_eq_str;
+
+# exact perf labels in table order, with the IPC group first
+val EVENTS: [9]str = [9]str{
+    "cycles:u", "instructions:u", "branches:u", "branch-misses:u", "cache-references:u",
+    "cache-misses:u", "context-switches", "cpu-migrations", "ref-cycles:u"
+};
+
+# complete row suffix when no counters can be collected
+val UNAVAILABLE: str = "na\tna\tna\tna\tna\tna\tna\tna\tna";
+
+# take a line or a single field, retaining empty columns
+# ---
+# rest: unconsumed input, advanced past the separator if present
+# sep:  line or field separator
+# ret:  borrowed text without surrounding whitespace
+fun take(rest: *View, sep: u8) View {
+    val data: str = rest.data;
+    var end:  usize;
+    for (end < rest.len && data[end] != sep) { end = end + 1; }
+    var next: usize = end;
+    if (next < rest.len) { next = next + 1; }
+    @rest = view(?data[next], rest.len - next);
+
+    var start: usize;
+    for (start < end && char_is_space(data[start])) { start = start + 1; }
+    for (start < end && char_is_space(data[end - 1])) { end = end - 1; }
+    ret view(?data[start], end - start);
+}
+
+# accept decimal digits only, never a placeholder, scaled value or overflow
+# ---
+# field: trimmed count or event run time
+# ret:   unsigned value if present and representable
+fun decimal(field: View) opt[u64] {
+    if (field.len == 0) { ret opt[u64].none{}; }
+    var n: u64;
+    var i: usize;
+    for (i < field.len) {
+        if (!char_is_digit(field.data[i])) { ret opt[u64].none{}; }
+        val digit: u64 = (field.data[i] - '0')::u64;
+        if (n > (~0u64 - digit) / 10) { ret opt[u64].none{}; }
+        n = n * 10 + digit;
+        i = i + 1;
+    }
+    ret opt[u64].some{n};
+}
+
+# require one unambiguous row that ran for the full enabled interval
+# ---
+# raw:   semicolon-separated perf stat output with scaling disabled
+# event: exact requested label including privilege modifiers
+# ret:   raw count or none, independently of other events in the group
+fun count(raw: str, event: str) opt[u64] {
+    var lines: View = str_view(raw);
+    var found: opt[u64];
+    for (lines.len != 0) {
+        var row: View = take(?lines, '\n');
+        if (row.len == 0 || row.data[0] == '#') { cnt; }
+        val value: View = take(?row, ';');
+        val unit:  View = take(?row, ';');
+        if (!view_eq_str(take(?row, ';'), event)) { cnt; }
+        if (sel found.some || unit.len != 0)      { ret opt[u64].none{}; }
+
+        val runtime: opt[u64] = decimal(take(?row, ';'));
+        if (sel runtime.none)  { ret opt[u64].none{}; }
+        if (runtime.some == 0) { ret opt[u64].none{}; }
+        val percent: View = take(?row, ';');
+        if (!view_eq_str(percent, "100.00") && !view_eq_str(percent, "100.0") && !view_eq_str(percent, "100")) {
+            ret opt[u64].none{};
+        }
+
+        found = decimal(value);
+        if (sel found.none) { ret found; }
+    }
+    ret found;
+}
+
+# render missing measurements separately from actual zeros
+# ---
+# f:     evidence pass
+# raw:   one perf stat log
+# event: requested label
+# ret:   decimal count or na
+fun cell(f: *Files, raw: str, event: str) str {
+    val n: opt[u64] = count(raw, event);
+    if (sel n.none) { ret "na"; }
+    ret make(f, "{}", n.some);
+}
+
+# record optional tool failures without masking a failure to record evidence
+# ---
+# f:       evidence pass
+# name:    file prefix for the invocation
+# command: bounded runner-owned shell command
+# ret:     whether the invocation succeeded
+fun launch(f: *Files, name: str, command: str) bool {
+    val status: str = make(f, "{}.status", name);
+    step(f, make(f, "{}; echo $? >{}", command, status));
+    ret str_equals(evidence.read(f, status), "0\n");
+}
+
+# collect one event selection in a fresh process and verify its stdout
+# ---
+# f:          evidence pass
+# name:       unique prefix within the private working directory
+# executable: allowlisted driver path
+# expected:   exact verified output including line endings
+# mode:       counters or end-to-end
+# events:     one literal event or the IPC group
+# ret:        raw stat log or empty for an unavailable pass
+fun measure(f: *Files, name: str, executable: str, expected: str, mode: str, events: str) str {
+    var setup:   str = "";
+    var control: str = "";
+    if (str_equals(mode, "counters")) {
+        setup   = "trap 'rm -f control ack || exit 1' EXIT && mkfifo control ack && ";
+        control = "-D -1 --control=fifo:control,ack ";
+    }
+
+    val raw:     str = make(f, "{}.stat", name);
+    val output:  str = make(f, "{}.out", name);
+    val command: str = make(f, "{}LC_ALL=C timeout -k 2 60 perf stat {}--no-scale --no-big-num -x ';' -o {} -e '{}' -- {} {} <batch.bin >{} 2>{}.log",
+        setup, control, raw, events, executable, mode, output, name);
+    if (!launch(f, name, command)) { ret ""; }
+    evidence.expect(f, output, expected);
+    if (f.failed != nil) { ret ""; }
+
+    # even a successful perf can leave an empty or missing report
+    val text: res[str, str] = tree.read(f.heap, f.dir, raw);
+    if (sel text.err) { ret ""; }
+    ret text.ok;
+}
+
+# collect optional secondary metrics after timing, never as timing samples
+# ---
+# f:          private evidence directory with batch.bin and first failure
+# language:   allowlisted filename component
+# executable: allowlisted command path relative to the evidence directory
+# expected:   exact verified stdout of a successful batch
+# whole:      measure end-to-end instead of using the driver's FIFO window
+# ret:        nine tab-separated unsigned counts or na in protocol order
+pub fun capture(f: *Files, language: str, executable: str, expected: str, whole: bool) str {
+    var mode: str = "counters";
+    if (whole) { mode = "end-to-end"; }
+    val prefix: str = make(f, "perf-{}-{}", language, mode);
+    if (!launch(f, prefix, make(f, "LC_ALL=C timeout -k 2 5 perf version >{}.version 2>&1", prefix))) { ret UNAVAILABLE; }
+
+    val group: str = make(f, "{{{},{}}}", EVENTS[0], EVENTS[1]);
+    val ipc:   str = measure(f, make(f, "{}-ipc", prefix), executable, expected, mode, group);
+    var row:   str = make(f, "{}\t{}", cell(f, ipc, EVENTS[0]), cell(f, ipc, EVENTS[1]));
+
+    var i: usize = 2;
+    for (i < $length_of(EVENTS) && f.failed == nil) {
+        val raw: str = measure(f, make(f, "{}-{}", prefix, i + 1), executable, expected, mode, EVENTS[i]);
+        row = make(f, "{}\t{}", row, cell(f, raw, EVENTS[i]));
+        i   = i + 1;
+    }
+    if (f.failed != nil) { ret UNAVAILABLE; }
+    ret row;
+}
+
+# distinguish a measured zero from a missing or unsupported group member
+test count__partial_group {
+    val raw:    str      = "# started\n\n<not supported>;;instructions:u;0;0.00;;\n 0 ;;cycles:u;234;100.00;;\r\n";
+    val cycles: opt[u64] = count(raw, "cycles:u");
+    if (sel cycles.none)  { ret 1; }
+    if (cycles.some != 0) { ret 2; }
+    val instructions: opt[u64] = count(raw, "instructions:u");
+    if (sel instructions.some) { ret 3; }
+    val full: opt[u64] = count("18446744073709551615;;branches:u;4;100.00;;", "branches:u");
+    if (sel full.none)      { ret 4; }
+    if (full.some != ~0u64) { ret 5; }
+}
+
+# reject incomplete, ambiguous or multiplexed observations independently
+test count__invalid_rows {
+    val raw: str =
+        \\7;;cycles:u;3;99.99;;
+        \\8;;instructions:u;4
+        \\18446744073709551616;;branches:u;5;100.00;;
+        \\0;;branch-misses:u;0;100.00;;
+        \\-1;;cache-references:u;7;100.00;;
+        \\0;;context-switches:u;6;100.00;;
+    ;
+    var i: usize;
+    for (i < $length_of(EVENTS)) {
+        val bad: opt[u64] = count(raw, EVENTS[i]);
+        if (sel bad.some) { ret 1; }
+        i = i + 1;
+    }
+    val repeat: opt[u64] = count("1;;cycles:u;5;100.00\n2;;cycles:u;5;100.00", "cycles:u");
+    if (sel repeat.some) { ret 2; }
+}
