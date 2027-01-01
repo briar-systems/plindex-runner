@@ -1,0 +1,294 @@
+use worker.submission.PLI_KERNEL;
+
+# Linux x86-64 timespec
+# ---
+# sec:  whole seconds
+# nsec: nanoseconds within the second
+rec Timespec {
+    sec:  i64;
+    nsec: i64;
+}
+
+# read a POSIX clock
+# ---
+# clock: clock ID
+# time:  destination
+# ret:   zero on success
+ext fun clock_gettime(clock: i32, time: *Timespec) i32;
+
+# open an existing file
+# ---
+# path:  NUL-terminated name
+# flags: access mode
+# ret:   descriptor or -1 on failure
+ext fun open(path: *u8, flags: i32, ...) i32;
+
+# release a descriptor
+# ---
+# fd:  open descriptor
+# ret: zero on success
+ext fun close(fd: i32) i32;
+
+# receive bytes
+# ---
+# fd:    input descriptor
+# buf:   destination
+# bytes: maximum transfer
+# ret:   bytes read, zero at EOF or -1 on failure
+ext fun read(fd: i32, buf: ptr, bytes: u64) i64;
+
+# send bytes
+# ---
+# fd:    output descriptor
+# buf:   source
+# bytes: maximum transfer
+# ret:   bytes written or -1 on failure
+ext fun write(fd: i32, buf: ptr, bytes: u64) i64;
+
+# Linux monotonic clock ID
+val CLOCK_MONOTONIC: i32 = 1;
+
+# open a FIFO without waiting for the peer to open its end
+val O_RDWR: i32 = 2;
+
+# maximum rows per batch
+val MAX_ROWS: u64 = 256;
+
+# maximum padded row length in words
+val MAX_WIDTH: u64 = 65536;
+
+# prepared arguments for one native mach call
+# ---
+# values: first word of the row, even when empty
+# n:      logical length excluding padding
+rec Row {
+    values: *u32;
+    n:      u64;
+}
+
+# keep the two bounded input buffers off the stack in zero-fill storage
+var original: [MAX_ROWS * MAX_WIDTH]u32;
+var values:   [MAX_ROWS * MAX_WIDTH]u32;
+
+# run one batch without setup, validation or I/O
+# ---
+# rows:    prepared arguments
+# count:   number of rows
+# results: one return value per row
+#[inline("never")]
+fun pli_batch(rows: *Row, count: u64, results: *u64) {
+    var i: u64 = 0;
+    for (i < count) {
+        results[i] = PLI_KERNEL(rows[i].values, rows[i].n);
+        i          = i + 1;
+    }
+}
+
+# compare a mode argument with a complete literal
+# ---
+# arg:  NUL-terminated argument
+# mode: expected spelling
+# ret:  exact match
+fun matches(arg: *u8, mode: *u8) u1 {
+    var i: u64 = 0;
+    for (mode[i] != 0 && arg[i] == mode[i]) { i = i + 1; }
+    ret arg[i] == mode[i];
+}
+
+# read a complete field, including short reads from a pipe
+# ---
+# dst:   destination
+# bytes: required byte count
+# ret:   complete read
+fun input(dst: ptr, bytes: u64) u1 {
+    val buf: *u8 = dst;
+    var at:  u64 = 0;
+    for (at < bytes) {
+        val n: i64 = read(0, ?buf[at], bytes - at);
+        if (n <= 0) { ret 0; }
+        at = at + n::u64;
+    }
+    ret 1;
+}
+
+# read and validate the padded input in native little-endian order
+# ---
+# rows:  destination for prepared arguments
+# count: validated number of rows
+# width: validated stride in words
+# ret:   exactly one complete batch with zero padding
+fun prepare(rows: *Row, count: u64, width: u64) u1 {
+    var lengths: [MAX_ROWS]u32;
+    if (!input(?lengths[0], count * 4)) { ret 0; }
+    val words: u64 = count * width;
+    var extra: u8;
+    if (!input(?values[0], words * 4) || read(0, ?extra, 1) != 0) { ret 0; }
+
+    var i: u64 = 0;
+    for (i < words) {
+        original[i] = values[i];
+        i           = i + 1;
+    }
+
+    i = 0;
+    for (i < count) {
+        val n: u64 = lengths[i]::u64;
+        if (n > width) { ret 0; }
+        val row: *u32 = ?values[i * width];
+        var j:   u64  = n;
+        for (j < width) {
+            if (row[j] != 0) { ret 0; }
+            j = j + 1;
+        }
+        rows[i] = Row{values: row, n: n};
+        i       = i + 1;
+    }
+    ret 1;
+}
+
+# verify all input words including padding
+# ---
+# words: size of the padded batch
+# ret:   no visible mutations
+fun unchanged(words: u64) u1 {
+    var i: u64 = 0;
+    for (i < words) {
+        if (values[i] != original[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# emit an unsigned decimal and LF without buffering in libc
+# ---
+# fd:    output descriptor
+# value: result or elapsed nanoseconds
+# ret:   complete write
+fun line(fd: i32, value: u64) u1 {
+    var buf: [21]u8;
+    var at:  u64 = 20;
+    buf[at] = '\n';
+    for {
+        at      = at - 1;
+        buf[at] = '0' + (value % 10)::u8;
+        value   = value / 10;
+        if (value == 0) { brk; }
+    }
+    for (at < 21) {
+        val n: i64 = write(fd, ?buf[at], 21 - at);
+        if (n <= 0) { ret 0; }
+        at = at + n::u64;
+    }
+    ret 1;
+}
+
+# exchange one atomic perf control message for ack, LF and a trailing NUL
+# ---
+# control: command FIFO
+# ack:     acknowledgement FIFO
+# command: LF-terminated message
+# bytes:   command length without NUL
+# ret:     complete exchange with the expected frame
+fun exchange(control: i32, ack: i32, command: *u8, bytes: u64) u1 {
+    if (write(control, command, bytes) != bytes) { ret 0; }
+    var reply: [6]u8;
+    ret read(ack, ?reply[0], 6) == 5 && matches(?reply[0], "ack\n");
+}
+
+# run one batch between perf handshakes
+# ---
+# rows:    prepared arguments
+# count:   number of rows
+# results: destination for all measured returns
+# ret:     both commands acknowledged
+fun counters(rows: *Row, count: u64, results: *u64) u1 {
+    val control: i32 = open("control", O_RDWR);
+    if (control < 0) { ret 0; }
+    fin { close(control); }
+    val ack: i32 = open("ack", O_RDWR);
+    if (ack < 0) { ret 0; }
+    fin { close(ack); }
+
+    if (!exchange(control, ack, "enable\n", 7)) { ret 0; }
+    pli_batch(rows, count, results);
+    ret exchange(control, ack, "disable\n", 8);
+}
+
+# process a single little-endian batch on Linux x86-64
+# ---
+# argc: argument count including program name
+# argv: program name and mode
+# ret:  zero only after validation and successful output
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (argc != 2) { ret 1; }
+    val sample: u1 = matches(argv[1], "sample");
+    val perf:   u1 = matches(argv[1], "counters");
+    if (!sample && !perf && !matches(argv[1], "verify") && !matches(argv[1], "end-to-end")) { ret 1; }
+
+    var header: [2]u32;
+    if (!input(?header[0], 8)) { ret 1; }
+    val count: u64 = header[0]::u64;
+    val width: u64 = header[1]::u64;
+    if (count == 0 || count > MAX_ROWS || width == 0 || width > MAX_WIDTH) { ret 1; }
+
+    var rows: [MAX_ROWS]Row;
+    if (!prepare(?rows[0], count, width)) { ret 1; }
+    val words: u64 = count * width;
+
+    var warm:    [MAX_ROWS]u64;
+    var results: [MAX_ROWS]u64;
+    if (sample || perf) {
+        pli_batch(?rows[0], count, ?warm[0]);
+        if (!unchanged(words)) { ret 1; }
+    }
+
+    var start: Timespec;
+    var stop:  Timespec;
+    if (sample) {
+        if (clock_gettime(CLOCK_MONOTONIC, ?start) != 0) { ret 1; }
+        pli_batch(?rows[0], count, ?results[0]);
+        if (clock_gettime(CLOCK_MONOTONIC, ?stop) != 0) { ret 1; }
+    }
+    or (perf) {
+        if (!counters(?rows[0], count, ?results[0])) { ret 1; }
+    }
+    or {
+        pli_batch(?rows[0], count, ?results[0]);
+    }
+
+    if (!unchanged(words)) { ret 1; }
+    if (sample || perf) {
+        var i: u64 = 0;
+        for (i < count) {
+            if (warm[i] != results[i]) { ret 1; }
+            i = i + 1;
+        }
+    }
+
+    val ns: i64 = (stop.sec - start.sec) * 1000000000 + stop.nsec - start.nsec;
+    if (sample && ns <= 0) { ret 1; }
+    var i: u64 = 0;
+    for (i < count) {
+        if (!line(1, results[i])) { ret 1; }
+        i = i + 1;
+    }
+    if (sample && !line(2, ns::u64)) { ret 1; }
+    ret 0;
+}
+
+# use the initial Linux stack directly, without std or a C startup object
+#[naked]
+#[noreturn]
+#[symbol("_start")]
+fun _start() {
+    #[noreturn]
+    asm x86-64 {
+        mov rdi, [rsp]
+        lea rsi, [rsp + 8]
+        call main
+        mov rdi, rax
+        mov eax, 60
+        syscall
+    }
+}
