@@ -1,0 +1,96 @@
+# local evidence files, preserving the first failure across sequential steps
+
+use plindex_runner.tree;
+use A:  std.allocator;
+use fs: std.filesystem;
+use std.format;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# arena and directory for one write or read pass
+# ---
+# heap:   command arena
+# dir:    checked directory, never interpolated into a command
+# failed: first diagnostic, nil until failure
+pub rec Files {
+    heap:   *A.Allocator;
+    dir:    str;
+    failed: str;
+}
+
+# format trusted templates into the command arena
+# ---
+# f:       evidence pass
+# pattern: template
+# args:    substitutions
+# ret:     formatted text or empty after failure
+pub fun make(f: *Files, pattern: str, args: ...) str {
+    if (f.failed != nil) { ret ""; }
+    val text: res[str, format.FormatError] = format.sprint(f.heap, pattern, args...);
+    if (sel text.err) {
+        f.failed = format.message(text.err);
+        ret "";
+    }
+    ret text.ok;
+}
+
+# store a complete text artifact or append to a log
+# ---
+# f:      evidence pass
+# name:   runner-owned filename
+# text:   terminated string
+# append: extend an existing log instead of replacing it
+pub fun store(f: *Files, name: str, text: str, append: bool) {
+    bytes(f, name, text, str_len(text), append);
+}
+
+# preserve bytes including embedded files without a string terminator
+# ---
+# f:      evidence pass
+# name:   runner-owned filename
+# text:   exact bytes to store
+# len:    number of bytes
+# append: extend an existing log instead of replacing it
+pub fun bytes(f: *Files, name: str, text: *u8, len: usize, append: bool) {
+    if (f.failed != nil) { ret; }
+    val file: res[str, A.Error] = path.join(f.heap, f.dir, name);
+    if (sel file.err) {
+        f.failed = A.message(file.err);
+        ret;
+    }
+    var saved: err[fs.FsError];
+    if (append)        { saved = fs.append_bytes(file.ok, text, len, 384); }
+    or                 { saved = fs.write_bytes(file.ok, text, len, 384); }
+    if (sel saved.err) { f.failed = tree.at(f.heap, name, fs.message(saved.err)); }
+}
+
+# require a nonempty regular text file, never a link or device
+# ---
+# f:    evidence pass
+# name: runner-owned filename
+# ret:  contents or empty after failure
+pub fun read(f: *Files, name: str) str {
+    if (f.failed != nil) { ret ""; }
+    val text: res[str, str] = tree.read(f.heap, f.dir, name);
+    if (sel text.err) {
+        f.failed = text.err;
+        ret "";
+    }
+    ret text.ok;
+}
+
+# compare a stored artifact with its canonical representation
+# ---
+# f:        evidence pass
+# name:     runner-owned filename
+# expected: complete expected bytes
+pub fun expect(f: *Files, name: str, expected: str) {
+    val text: str = read(f, name);
+    if (f.failed == nil && !str_equals(text, expected)) { f.failed = tree.at(f.heap, name, "unexpected evidence"); }
+}

@@ -1,0 +1,192 @@
+# explicit reviewed-source workflow, separate from discovery and replay
+
+use J: json.value;
+use json.value.Value;
+use plindex_runner.analysis.ROUNDS;
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use plindex_runner.index;
+use plindex_runner.metadata;
+use plindex_runner.rounds;
+use plindex_runner.tree;
+use A:  std.allocator;
+use fs: std.filesystem;
+use std.format;
+use io: std.io.error;
+use std.io.writer;
+use std.process.exec;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+
+# freeze the reviewed driver with the runner binary, independent of cwd
+#[embed("../harness/u32.c")]
+val DRIVER: [_]u8;
+
+# serialize validated fixture numbers, not their original JSON spellings
+# ---
+# heap: command arena
+# data: known kernel metadata after discovery
+# ret:  driver stdin or diagnostic
+fun fixtures(heap: *A.Allocator, data: *Value) res[str, str] {
+    val cases: *Value = metadata.member(heap, data, "workloads");
+    if (cases == nil) { ret res[str, str].err{"cannot read workloads"}; }
+    var buffer: writer.Memory;
+    var w:      writer.Writer                  = writer.memory_growing(?buffer, heap);
+    val count:  res[usize, format.FormatError] = format.format(?w, "{}\n", J.value_count(cases));
+    if (sel count.err) { ret res[str, str].err{format.message(count.err)}; }
+    var i: usize;
+    for (i < J.value_count(cases)) {
+        val item: opt[*Value] = J.value_get(cases, i);
+        if (sel item.none) { ret res[str, str].err{"missing workload"}; }
+        val input:    *Value = metadata.member(heap, item.some, "input");
+        val expected: *Value = metadata.member(heap, item.some, "expected");
+        if (input == nil || expected == nil) { ret res[str, str].err{"missing fixture data"}; }
+        val len: res[usize, format.FormatError] = format.format(?w, "{} ", J.value_count(input));
+        if (sel len.err) { ret res[str, str].err{format.message(len.err)}; }
+        var j: usize;
+        for (j < J.value_count(input)) {
+            val term: opt[*Value] = J.value_get(input, j);
+            if (sel term.none) { ret res[str, str].err{"missing fixture term"}; }
+            val number: res[usize, format.FormatError] = format.format(?w, "{} ", J.value_number(term.some));
+            if (sel number.err) { ret res[str, str].err{format.message(number.err)}; }
+            j = j + 1;
+        }
+        val result: res[usize, format.FormatError] = format.format(?w, "{}\n", J.value_number(expected));
+        if (sel result.err) { ret res[str, str].err{format.message(result.err)}; }
+        i = i + 1;
+    }
+    ret res[str, str].ok{writer.memory_text(?buffer)};
+}
+
+# log each command before launch, passing the output path only as child cwd
+# ---
+# f:       private directory and first failure
+# command: runner literals with only allowlisted symbols and generated names
+fun step(f: *Files, command: str) {
+    val line: str = make(f, "( {} ) 2>>diagnostics.log\n", command);
+    store(f, "commands.log", line, 1);
+    if (f.failed != nil) { ret; }
+    val status: res[exec.ExitStatus, exec.Error] = exec.run_shell(line, f.dir, exec.Environment.inherit{});
+    if (sel status.err) {
+        f.failed = tree.at(f.heap, command, exec.message(status.err));
+        ret;
+    }
+    if (!exec.exited(status.ok) || exec.code(status.ok) != 0) {
+        f.failed = tree.at(f.heap, command, "failed, see diagnostics.log");
+    }
+}
+
+# use the same separately compiled driver object for both executables
+# ---
+# f:      evidence pass
+# symbol: literal entry point selected by the runner
+fun build(f: *Files, symbol: str) {
+    val adapter: str = make(f, "mod submission;\n#[no_mangle]\npub unsafe extern \"C\" fn {}(data: *const u32, n: usize) -> u64 {}\n    submission::{}(std::slice::from_raw_parts(data, n))\n{}\n", symbol, "{", symbol, "}");
+    store(f, "adapter.rs", adapter, 0);
+    step(f, "uname -srm >host.txt && LC_ALL=C lscpu >>host.txt");
+    step(f, "gcc -v >tools.txt 2>&1 && rustc -vV >>tools.txt && ld --version >>tools.txt && objdump --version >>tools.txt");
+    step(f, make(f, "timeout -k 2 60 gcc -O3 -std=c11 -march=x86-64 -fno-lto -DKERNEL={} -DCALLS={} -c u32.c -o driver.o", symbol, rounds.CALLS));
+    step(f, "timeout -k 2 60 gcc -O3 -std=c11 -march=x86-64 -fno-lto -c impl.c -o c.o");
+    step(f, "timeout -k 2 60 rustc --edition=2021 --crate-type staticlib -C opt-level=3 -C target-cpu=x86-64 -C panic=abort -C codegen-units=1 -C lto=off adapter.rs -o rust.a");
+    step(f, "timeout -k 2 60 gcc -fno-lto driver.o c.o -o c.bin");
+    step(f, "timeout -k 2 60 gcc -fno-lto driver.o rust.a -ldl -lpthread -lm -o rust.bin");
+    step(f, "sha256sum kernel.id goal.id kernel.json spec.md fixtures.txt u32.c impl.c submission.rs adapter.rs driver.o c.o rust.a c.bin rust.bin >SHA256SUMS");
+    step(f, make(f, "objdump -d --disassemble={} c.bin >c.asm && objdump -d --disassemble={} rust.bin >rust.asm", symbol, symbol));
+    step(f, make(f, "objdump -d --no-addresses --no-show-raw-insn --disassemble={} c.bin >c.txt && objdump -d --no-addresses --no-show-raw-insn --disassemble={} rust.bin >rust.txt", symbol, symbol));
+    step(f, make(f, "grep -Fq '<{}>:' c.txt && grep -Fq '<{}>:' rust.txt", symbol, symbol));
+    step(f, "diff -u --label c --label rust c.txt rust.txt >assembly.diff || test $? -eq 1");
+}
+
+# require both implementations to pass before any timed batch
+# ---
+# f: evidence pass
+fun verify(f: *Files) {
+    step(f, "timeout -k 2 60 ./c.bin verify <fixtures.txt >c.verify");
+    evidence.expect(f, "c.verify", "ok\n");
+    step(f, "timeout -k 2 60 ./rust.bin verify <fixtures.txt >rust.verify");
+    evidence.expect(f, "rust.verify", "ok\n");
+}
+
+# execute one process at its predetermined position, with no retries
+# ---
+# f:        evidence pass
+# run:      selected comparison
+# i:        zero-based round
+# language: runner-selected c or rust
+fun batch(f: *Files, run: *rounds.Run, i: usize, language: str) {
+    val name: str = rounds.filename(f, i, language);
+    step(f, make(f, "timeout -k 2 60 ./{}.bin sample </dev/null >{}", language, name));
+    val elapsed: i64 = rounds.sample(f, name);
+    if (str_equals(language, "c")) { run.pairs[i].c_ns = elapsed; }
+    or                             { run.pairs[i].rust_ns = elapsed; }
+}
+
+# run a balanced schedule and commit the table only after every pair succeeds
+# ---
+# f:   evidence pass
+# run: verified comparison
+# ret: descriptive summary or first diagnostic
+fun measure(f: *Files, run: *rounds.Run) res[str, str] {
+    rounds.schedule(run);
+    store(f, "schedule.csv", rounds.order(f, run), 0);
+    var i: usize;
+    for (i < ROUNDS && f.failed == nil) {
+        batch(f, run, i, run.first[i]);
+        if (str_equals(run.first[i], "c")) { batch(f, run, i, "rust"); }
+        or                                 { batch(f, run, i, "c"); }
+        i = i + 1;
+    }
+    store(f, "samples.csv", rounds.table(f, run), 0);
+    ret rounds.summary(f, run);
+}
+
+# execute only after the CLI has required explicit review and loaded a snapshot
+# ---
+# heap:     command arena
+# snapshot: validated, stationary checkout
+# kernel:   requested kernel ID
+# goal:     common goal ID
+# dir:      new evidence directory
+# timed:    whether to sample after verification
+# ret:      verification status or descriptive summary, or a failure
+pub fun reviewed(heap: *A.Allocator, snapshot: *index.Snapshot, kernel: str, goal: str, dir: str, timed: bool) res[str, str] {
+    $if ($mach.build.sys != $mach.sys.linux || $mach.build.arch != $mach.arch.x86_64) {
+        ret res[str, str].err{"local execution requires Linux x86-64"};
+    }
+    val symbol: str           = metadata.u32_symbol(kernel, 1);
+    val spec:   *index.Kernel = index.revision(snapshot, kernel, 1);
+    if (symbol == nil || spec == nil || !index.is_goal(goal)) { ret res[str, str].err{"unsupported kernel v1 or goal"}; }
+    val c:    *index.Implementation = index.find(snapshot, "c", kernel, 1, goal);
+    val rust: *index.Implementation = index.find(snapshot, "rust", kernel, 1, goal);
+    if (c == nil || rust == nil || !str_ends_with(c.source, ".c") || !str_ends_with(rust.source, ".rs")) {
+        ret res[str, str].err{"need both reviewed C and Rust sources for this goal"};
+    }
+    val cases: res[str, str] = fixtures(heap, spec.metadata);
+    if (sel cases.err) { ret cases; }
+    val created: err[io.Error] = fs.create_dir(dir, 448);
+    if (sel created.err) { ret res[str, str].err{tree.at(heap, dir, io.kind_name(created.err.kind))}; }
+    var f: Files = Files{heap: heap, dir: dir};
+    store(?f, "kernel.id", kernel, 0);
+    store(?f, "goal.id", goal, 0);
+    store(?f, "selection.txt", make(?f, "unqualified local-u32-v1\n{}\n{}\n{}\n", spec.spec, c.source, rust.source), 0);
+    store(?f, "kernel.json", spec.json, 0);
+    store(?f, "spec.md", spec.contract, 0);
+    store(?f, "fixtures.txt", cases.ok, 0);
+    evidence.bytes(?f, "u32.c", ?DRIVER[0], $length_of(DRIVER), 0);
+    store(?f, "impl.c", c.code, 0);
+    store(?f, "submission.rs", rust.code, 0);
+    build(?f, symbol);
+    verify(?f);
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    if (!timed)          { ret res[str, str].ok{"Verified C and Rust fixtures and generated input. No timing or qualification."}; }
+    var run: rounds.Run = rounds.Run{kernel: kernel, goal: goal};
+    ret measure(?f, ?run);
+}

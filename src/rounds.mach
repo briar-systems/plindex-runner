@@ -1,0 +1,175 @@
+# paired local protocol and read-only replay, without subprocess access
+
+use plindex_runner.analysis;
+use plindex_runner.analysis.Pair;
+use plindex_runner.analysis.ROUNDS;
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.index;
+use plindex_runner.metadata;
+use plindex_runner.tree;
+use A: std.allocator;
+use std.rand;
+use std.types.char.char_is_digit;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# number of calls in one driver sample
+pub val CALLS: i64 = 256;
+
+# one frozen local comparison, indexed by round rather than execution position
+# ---
+# kernel: v1 kernel ID
+# goal:   common implementation goal
+# first:  language to run first in each round
+# pairs:  positive batch times in nanoseconds
+pub rec Run {
+    kernel: str;
+    goal:   str;
+    first:  [ROUNDS]str;
+    pairs:  [ROUNDS]Pair;
+}
+
+# freeze a reproducible permutation of six pairs in each order
+# ---
+# run: selected comparison
+pub fun schedule(run: *Run) {
+    var i: usize;
+    for (i < ROUNDS) {
+        if (i < ROUNDS / 2) { run.first[i] = "c"; }
+        or                  { run.first[i] = "rust"; }
+        i = i + 1;
+    }
+    var rng: rand.Rng = rand.seed(0x706c696e646578, 0x753332, 0x726f756e6473, 1);
+    rand.shuffle[str](?rng, ?run.first[0], ROUNDS);
+}
+
+# enforce the driver's one-line protocol and process timeout bound
+# ---
+# text: unmodified stdout
+# ret:  positive batch duration in ns or zero for invalid output
+fun duration(text: str) i64 {
+    if (text[0] < '1' || text[0] > '9') { ret 0; }
+    var n: i64;
+    var i: usize;
+    for (char_is_digit(text[i])) {
+        n = n * 10 + (text[i] - '0')::i64;
+        if (n > 60000000000) { ret 0; }
+        i = i + 1;
+    }
+    if (text[i] != '\n' || text[i + 1] != 0) { ret 0; }
+    ret n;
+}
+
+# identify a sample independently of which language went first
+# ---
+# f:        evidence pass
+# i:        zero-based round
+# language: c or rust
+# ret:      filename
+pub fun filename(f: *Files, i: usize, language: str) str {
+    ret make(f, "{}-{}.ns", i + 1, language);
+}
+
+# require a complete raw measurement before continuing
+# ---
+# f:    evidence pass
+# name: raw sample file
+# ret:  batch duration or zero after failure
+pub fun sample(f: *Files, name: str) i64 {
+    val n: i64 = duration(evidence.read(f, name));
+    if (f.failed == nil && n == 0) { f.failed = tree.at(f.heap, name, "invalid sample"); }
+    ret n;
+}
+
+# expose the exact order before the first process starts
+# ---
+# f:   evidence pass
+# run: scheduled pair
+# ret: canonical schedule file
+pub fun order(f: *Files, run: *Run) str {
+    var text: str = "round,first\n";
+    var i:    usize;
+    for (i < ROUNDS) {
+        text = make(f, "{}{},{}\n", text, i + 1, run.first[i]);
+        i    = i + 1;
+    }
+    ret text;
+}
+
+# bind each aggregate row to its operation, order and raw observations
+# ---
+# f:   evidence pass
+# run: completed comparison
+# ret: canonical table
+pub fun table(f: *Files, run: *Run) str {
+    var text: str = "protocol,kernel,version,goal,round,first,calls,c_ns,rust_ns\n";
+    var i:    usize;
+    for (i < ROUNDS) {
+        text = make(f, "{}local-u32-v1,{},1,{},{},{},{},{},{}\n", text, run.kernel, run.goal, i + 1, run.first[i], CALLS, run.pairs[i].c_ns, run.pairs[i].rust_ns);
+        i    = i + 1;
+    }
+    ret text;
+}
+
+# label a complete local run, never an individual time or incomplete pair
+# ---
+# f:   evidence pass
+# run: completed comparison
+# ret: human-readable summary or diagnostic
+pub fun summary(f: *Files, run: *Run) res[str, str] {
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    val report: res[str, str] = analysis.report(f.heap, ?run.pairs[0], ROUNDS, CALLS);
+    if (sel report.err) { ret report; }
+    val text: str = make(f, "{} v1 / {} / local-u32-v1\n{}", run.kernel, run.goal, report.ok);
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    ret res[str, str].ok{text};
+}
+
+# replay raw files only when the verifications, schedule and complete table agree
+# ---
+# heap: command arena
+# dir:  local evidence directory
+# ret:  reconstructed summary or diagnostic
+pub fun analyze(heap: *A.Allocator, dir: str) res[str, str] {
+    val checked: res[str, str] = tree.checkout(heap, dir);
+    if (sel checked.err) { ret checked; }
+    var f:      Files = Files{heap: heap, dir: checked.ok};
+    val kernel: str   = evidence.read(?f, "kernel.id");
+    val goal:   str   = evidence.read(?f, "goal.id");
+    if (f.failed != nil)                                               { ret res[str, str].err{f.failed}; }
+    if (metadata.u32_symbol(kernel, 1) == nil || !index.is_goal(goal)) { ret res[str, str].err{"unknown local selection"}; }
+    var run: Run = Run{kernel: kernel, goal: goal};
+    schedule(?run);
+    evidence.expect(?f, "c.verify", "ok\n");
+    evidence.expect(?f, "rust.verify", "ok\n");
+    evidence.expect(?f, "schedule.csv", order(?f, ?run));
+    var i: usize;
+    for (i < ROUNDS && f.failed == nil) {
+        run.pairs[i].c_ns    = sample(?f, filename(?f, i, "c"));
+        run.pairs[i].rust_ns = sample(?f, filename(?f, i, "rust"));
+        i                    = i + 1;
+    }
+    evidence.expect(?f, "samples.csv", table(?f, ?run));
+    ret summary(?f, ?run);
+}
+
+# reject truncated, contaminated and out-of-range observations
+test rounds__protocol {
+    if (duration("123\n") != 123 || duration("60000000000\n") != 60000000000)                                { ret 1; }
+    if (duration("0\n") != 0 || duration("01\n") != 0 || duration("2") != 0 || duration("3\n4\n") != 0)      { ret 2; }
+    if (duration("60000000001\n") != 0 || duration("-4\n") != 0 || duration("999999999999999999999\n") != 0) { ret 3; }
+    var run: Run;
+    schedule(?run);
+    var i: usize;
+    var c: usize;
+    for (i < ROUNDS) {
+        if (str_equals(run.first[i], "c"))     { c = c + 1; }
+        or (!str_equals(run.first[i], "rust")) { ret 4; }
+        i = i + 1;
+    }
+    if (c != 6) { ret 5; }
+}

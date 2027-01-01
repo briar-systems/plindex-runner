@@ -18,7 +18,7 @@ enum {
     kernel = KERNEL_ID(KERNEL)
 };
 
-enum { elements = 65536, calls = 256 };
+enum { elements = 65536, calls = CALLS };
 
 static _Noreturn void fail(const char *message)
 {
