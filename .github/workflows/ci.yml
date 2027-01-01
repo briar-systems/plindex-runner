@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Mach
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MACH_VERSION: '8.30.0'
+        run: |
+          export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/briar-systems/mach/v$MACH_VERSION/dist/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
+      - run: mach dep pull .
+      - run: mach fmt --check .
+      - run: mach build .
+      - run: mach test . --all
