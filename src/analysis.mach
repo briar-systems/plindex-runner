@@ -1,0 +1,154 @@
+# offline summaries of one unqualified local run
+
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.collections.sort;
+use std.format;
+use std.io.writer;
+use std.text.string.str_dup;
+use std.types.bool.bool;
+#[testing]
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_contains;
+
+# complete paired rounds in a local run, six with each implementation first
+pub val ROUNDS: usize = 12;
+
+# elapsed times for two equal-sized batches in the same round
+# ---
+# c_ns:    C batch time in nanoseconds
+# rust_ns: Rust batch time in nanoseconds
+pub rec Pair {
+    c_ns:    i64;
+    rust_ns: i64;
+}
+
+# keep small positive ratios visible without printing every binary64 digit
+# ---
+# w:     report buffer
+# label: text preceding the value
+# value: statistic to display
+# ret:   whether the entire field fit
+fun field(w: *writer.Writer, label: str, value: f64) bool {
+    val text: res[usize, writer.WriteError] = format.write_str(w, label);
+    if (sel text.err) { ret 0; }
+    val number: res[usize, writer.WriteError] = format.write_f64_g(w, value, 6);
+    ret sel number.ok;
+}
+
+# sort a private series and show the median, middle half and full range
+# ---
+# w:      report buffer
+# label:  series name and median label
+# values: one value per round, left in increasing order
+# ret:    whether the entire row fit
+fun distribution(w: *writer.Writer, label: str, values: *f64) bool {
+    sort.sort[f64](values, ROUNDS);
+    ret field(w, label, (values[5] + values[6]) / 2.0) &&
+        field(w, "  Q1=", (values[2] + values[3]) / 2.0) &&
+        field(w, "  Q3=", (values[8] + values[9]) / 2.0) &&
+        field(w, "  min=", values[0]) && field(w, "  max=", values[11]);
+}
+
+# describe a complete run without modifying or filtering the raw rounds
+# ---
+# heap:  allocator for the returned text
+# pairs: matched batches in round order
+# count: number of readable pairs, exactly ROUNDS
+# calls: calls in each timed batch
+# ret:   owned report without a trailing newline or a static diagnostic
+pub fun report(heap: *A.Allocator, pairs: *Pair, count: usize, calls: i64) res[str, str] {
+    if (heap == nil || heap.fn_allocate == nil) { ret res[str, str].err{"missing report allocator"}; }
+    if (pairs == nil || count != ROUNDS)        { ret res[str, str].err{"expected 12 paired rounds"}; }
+    if (calls <= 0)                             { ret res[str, str].err{"expected a positive call count per batch"}; }
+
+    var c:     [ROUNDS]f64;
+    var rust:  [ROUNDS]f64;
+    var ratio: [ROUNDS]f64;
+    var i:     usize = 0;
+    for (i < count) {
+        if (pairs[i].c_ns <= 0 || pairs[i].rust_ns <= 0) {
+            ret res[str, str].err{"expected positive C and Rust times in every round"};
+        }
+        val c_ns:    f64 = pairs[i].c_ns::f64;
+        val rust_ns: f64 = pairs[i].rust_ns::f64;
+        c[i]     = c_ns / calls::f64;
+        rust[i]  = rust_ns / calls::f64;
+        ratio[i] = rust_ns / c_ns;
+        i        = i + 1;
+    }
+
+    var buf:     [1024]u8;
+    var storage: writer.Memory;
+    var w:       writer.Writer                  = writer.memory(?storage, ?buf[0], $length_of(buf));
+    val header:  res[usize, format.FormatError] = format.format(?w,
+        "Unqualified local run: {} paired rounds, {} calls per batch. Descriptive only, no ranking.", count, calls);
+    if (sel header.err) { ret res[str, str].err{format.message(header.err)}; }
+    if (!distribution(?w, "\nC ns/call: median=", ?c[0]) ||
+        !distribution(?w, "\nRust ns/call: median=", ?rust[0]) ||
+        !distribution(?w, "\nPaired Rust time / C time: median=", ?ratio[0])) {
+        ret res[str, str].err{"report buffer too small"};
+    }
+
+    # omitting any one pair leaves the sixth or seventh ratio in the middle
+    if (!field(?w, "\nLeave-one-pair-out median ratio range (not a confidence interval): ", ratio[5]) ||
+        !field(?w, " to ", ratio[6])) {
+        ret res[str, str].err{"report buffer too small"};
+    }
+    val text: res[str, A.Error] = str_dup(heap, writer.memory_text(?storage));
+    if (sel text.err) { ret res[str, str].err{A.message(text.err)}; }
+    ret res[str, str].ok{text.ok};
+}
+
+# opposite trends distinguish the paired median from the ratio of medians
+test report__paired {
+    var buf:   [1024]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 1; }
+    var pairs: [ROUNDS]Pair;
+    var i:     usize = 0;
+    for (i < ROUNDS) {
+        pairs[i] = Pair{c_ns: (i + 1)::i64, rust_ns: 2 * (ROUNDS - i)::i64};
+        i        = i + 1;
+    }
+    val text: res[str, str] = report(?heap, ?pairs[0], ROUNDS, 2);
+    if (sel text.err)                                                                          { ret 2; }
+    if (!str_contains(text.ok, "Unqualified local run: 12 paired rounds, 2 calls per batch"))  { ret 3; }
+    if (!str_contains(text.ok, "C ns/call: median=3.25  Q1=1.75  Q3=4.75  min=0.5  max=6"))    { ret 4; }
+    if (!str_contains(text.ok, "Rust ns/call: median=6.5"))                                    { ret 5; }
+    if (!str_contains(text.ok, "Rust time / C time: median=2.02381  Q1=0.744444  Q3=5.58333")) { ret 6; }
+    if (!str_contains(text.ok, "1.71429 to 2.33333"))                                          { ret 7; }
+    if (pairs[0].rust_ns != 24 || pairs[11].c_ns != 12)                                        { ret 8; }
+}
+
+# reject missing or invalid batches instead of silently reducing the sample
+test report__invalid {
+    var buf:   [1024]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 1; }
+    var pairs: [ROUNDS]Pair;
+    var i:     usize = 0;
+    for (i < ROUNDS) {
+        pairs[i] = Pair{c_ns: 1, rust_ns: 1};
+        i        = i + 1;
+    }
+    val missing: res[str, str] = report(?heap, nil, ROUNDS, 1);
+    val partial: res[str, str] = report(?heap, ?pairs[0], ROUNDS - 1, 1);
+    val empty:   res[str, str] = report(?heap, ?pairs[0], ROUNDS, 0);
+    if (sel missing.ok || sel partial.ok || sel empty.ok) { ret 2; }
+    pairs[11].c_ns = 0;
+    val zero: res[str, str] = report(?heap, ?pairs[0], ROUNDS, 1);
+    if (sel zero.ok) { ret 3; }
+    pairs[11] = Pair{c_ns: 1, rust_ns: -1};
+    val negative: res[str, str] = report(?heap, ?pairs[0], ROUNDS, 1);
+    if (sel negative.ok) { ret 4; }
+}
