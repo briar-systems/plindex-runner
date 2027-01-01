@@ -1,51 +1,145 @@
+use plindex_runner.index;
 use plindex_runner.plan;
-use std.allocator;
+use plindex_runner.tree;
+use A: std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
-use std.collections.vector;
-use fs: std.filesystem;
 use std.format.FormatError;
 use std.print;
 use std.runtime;
+use std.types.bool.bool;
 use std.types.error.err;
+use std.types.path;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 
-# print one validated selection without running the kernel
+# report only a fully validated inventory, in snapshot order
 # ---
-# argc: argument count including the program name
-# argv: program name, plan subcommand and path
-# ret:  zero on success, two for usage errors or one on failure
-#[symbol("main")]
-fun main(argc: i64, argv: **u8) i64 {
-    if (argc != 3 || !str_equals(argv[1], "plan")) {
-        print.eprintln("usage: plindex_runner plan <plan.json>");
-        ret 2;
+# snapshot: discovered checkout
+# ret:      zero on success or one on output failure
+fun inventory(snapshot: *index.Snapshot) i64 {
+    val counts: res[usize, FormatError] = print.printlnf("languages={} kernels={} implementations={}",
+        snapshot.languages.len, snapshot.kernels.len, snapshot.implementations.len);
+    if (sel counts.err) { ret 1; }
+    var i: usize = 0;
+    for (i < snapshot.languages.len) {
+        val line: res[usize, FormatError] = print.printlnf("language {}", snapshot.languages.data[i].id);
+        if (sel line.err) { ret 1; }
+        i = i + 1;
     }
+    i = 0;
+    for (i < snapshot.kernels.len) {
+        val k:    *index.Kernel           = ?snapshot.kernels.data[i];
+        val line: res[usize, FormatError] = print.printlnf("kernel {} v{} spec={}", k.id, k.version, k.spec);
+        if (sel line.err) { ret 1; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < snapshot.implementations.len) {
+        val row:  *index.Implementation   = ?snapshot.implementations.data[i];
+        val line: res[usize, FormatError] = print.printlnf("implementation {} {} v{} {} source={}",
+            row.language, row.kernel, row.version, row.goal, row.source);
+        if (sel line.err) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
 
-    var a:    allocator.Allocator;
-    val made: err[allocator.Error] = page.make(?a);
-    if (sel made.err) {
-        print.eprintln("cannot initialize allocator");
-        ret 1;
-    }
-    var input: res[vector.Vector[u8], fs.FsError] = fs.read_bytes(?a, argv[2]);
+# report a resolved selection without building or executing code
+# ---
+# heap:     command arena
+# snapshot: discovered checkout
+# file:     plan path
+# ret:      zero on success or one on input, selection or output failure
+fun dry_run(heap: *A.Allocator, snapshot: *index.Snapshot, file: str) i64 {
+    val input: res[str, str] = tree.read(heap, "", file);
     if (sel input.err) {
-        print.eprintlnf("cannot read plan: {}", argv[2]);
+        print.eprintlnf("cannot read plan: {}", input.err);
         ret 1;
     }
-    fin { vector.dnit[u8](?input.ok); }
-
-    val parsed: res[plan.Plan, str] = plan.parse(input.ok.data, input.ok.len);
+    val parsed: res[plan.Plan, str] = plan.parse(input.ok, str_len(input.ok));
     if (sel parsed.err) {
         print.eprintlnf("invalid plan: {}", parsed.err);
         ret 1;
     }
-    val p:       *plan.Plan              = ?parsed.ok;
+    val p:        *plan.Plan                      = ?parsed.ok;
+    val selected: res[*index.Implementation, str] = plan.resolve(heap, snapshot, p);
+    if (sel selected.err) {
+        print.eprintlnf("invalid plan: {}", selected.err);
+        ret 1;
+    }
     val written: res[usize, FormatError] = print.printlnf(
-        "dry run: schema={} kernel={} version={} workload={} language={} goal={} target={} isa={} threads={}",
-        p.schema, ?p.kernel[0], p.version, ?p.workload[0], ?p.language[0], ?p.goal[0], ?p.target[0], ?p.isa[0], p.threads);
+        "dry run: schema={} kernel={} version={} workload={} language={} goal={} target={} isa={} threads={} source={}",
+        p.schema, ?p.kernel[0], p.version, ?p.workload[0], ?p.language[0], ?p.goal[0], ?p.target[0], ?p.isa[0], p.threads, selected.ok.source);
     if (sel written.err) { ret 1; }
     ret 0;
+}
+
+# infer the checkout only for plans in its examples directory
+# ---
+# heap: command arena
+# file: plan path
+# ret:  checkout root or nil when an explicit root is needed
+fun example_root(heap: *A.Allocator, file: str) str {
+    val examples: res[str, A.Error] = path.parent(heap, file);
+    if (sel examples.err)                                    { ret nil; }
+    if (!str_equals(path.filename(examples.ok), "examples")) { ret nil; }
+    val root: res[str, A.Error] = path.parent(heap, examples.ok);
+    if (sel root.err) { ret nil; }
+    ret root.ok;
+}
+
+# share one discovery pass and one arena across either command
+# ---
+# argc: argument count including the program name
+# argv: command and paths
+# ret:  zero on success, two for usage errors or one on failure
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    val discover:    bool = argc == 3 && str_equals(argv[1], "discover");
+    val select_plan: bool = (argc == 3 || argc == 4) && str_equals(argv[1], "plan");
+    if (!discover && !select_plan) {
+        print.eprintln("usage: plindex_runner discover <root>\n       plindex_runner plan <plan.json> [<root>]");
+        ret 2;
+    }
+
+    var backing: A.Allocator;
+    val made:    err[A.Error] = page.make(?backing);
+    if (sel made.err) {
+        print.eprintln(A.message(made.err));
+        ret 1;
+    }
+    var storage: arena.Arena;
+    val started: err[A.Error] = arena.init(?storage, ?backing, 0);
+    if (sel started.err) {
+        print.eprintln(A.message(started.err));
+        ret 1;
+    }
+    fin { arena.dnit(?storage); }
+    var heap:  A.Allocator;
+    val ready: err[A.Error] = arena.allocator(?heap, ?storage);
+    if (sel ready.err) {
+        print.eprintln(A.message(ready.err));
+        ret 1;
+    }
+
+    var root: str = argv[2];
+    if (argc == 4) { root = argv[3]; }
+    or (select_plan) {
+        root = example_root(?heap, argv[2]);
+        if (root == nil) {
+            print.eprintln("provide <root> for plans outside examples/");
+            ret 2;
+        }
+    }
+    val loaded: res[index.Snapshot, str] = index.load(?heap, root);
+    if (sel loaded.err) {
+        print.eprintlnf("discovery failed: {}", loaded.err);
+        ret 1;
+    }
+    if (discover) { ret inventory(?loaded.ok); }
+    ret dry_run(?heap, ?loaded.ok, argv[2]);
 }

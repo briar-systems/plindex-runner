@@ -3,6 +3,14 @@ use json.error.JsonError;
 use json.scan;
 use json.value.Value;
 #[testing]
+use plindex_runner.document;
+use plindex_runner.index;
+use plindex_runner.metadata;
+use plindex_runner.tree;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+#[testing]
 use std.memory;
 use std.types.bool.bool;
 use std.types.error.err;
@@ -18,10 +26,10 @@ pub def Text: [65]u8;
 # a dry-run selection with its own decoded strings
 # ---
 # schema:   plan format version
-# kernel:   catalog kernel ID
+# kernel:   kernel directory ID
 # version:  kernel specification version
-# workload: catalog workload ID
-# language: catalog language ID
+# workload: workload ID in the selected revision
+# language: language directory ID
 # goal:     implementation goal
 # target:   requested platform
 # isa:      requested instruction set policy
@@ -80,7 +88,7 @@ fun integer(p: *scan.Parser, dst: *i64) bool {
         val c: u8 = p.src[p.pos];
         if (c < '0' || c > '9') { brk; }
         @dst = @dst * 10 + (c - '0')::i64;
-        if (@dst > 2147483647) { ret 0; }
+        if (@dst > tree.MAX_VERSION) { ret 0; }
         p.pos = p.pos + 1;
     }
     ret @dst > 0;
@@ -105,21 +113,6 @@ fun member(p: *scan.Parser, plan: *Plan, name: str) bool {
     ret 0;
 }
 
-# check the catalog spelling without looking up catalog membership
-# ---
-# s:   decoded plan text
-# ret: whether the ID starts with a lowercase letter and uses only allowed bytes
-fun identifier(s: str) bool {
-    if (s[0] < 'a' || s[0] > 'z') { ret 0; }
-    var i: usize = 1;
-    for (s[i] != 0) {
-        val c: u8 = s[i];
-        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-') { ret 0; }
-        i = i + 1;
-    }
-    ret 1;
-}
-
 # parse exactly one flat plan and check the supported planning profile
 # ---
 # src: plan file bytes
@@ -140,16 +133,13 @@ pub fun parse(src: *u8, len: usize) res[Plan, str] {
     scan.skip_ws(?p);
     if (p.pos != len) { ret res[Plan, str].err{"trailing data"}; }
 
-    if (plan.schema != 1)               { ret res[Plan, str].err{"expected schema 1"}; }
-    if (!identifier(?plan.kernel[0]))   { ret res[Plan, str].err{"invalid kernel ID"}; }
-    if (plan.version == 0)              { ret res[Plan, str].err{"missing version"}; }
-    if (!identifier(?plan.workload[0])) { ret res[Plan, str].err{"invalid workload ID"}; }
-    if (!identifier(?plan.language[0])) { ret res[Plan, str].err{"invalid language ID"}; }
+    if (plan.schema != 1)                    { ret res[Plan, str].err{"expected schema 1"}; }
+    if (!tree.identifier(?plan.kernel[0]))   { ret res[Plan, str].err{"invalid kernel ID"}; }
+    if (plan.version == 0)                   { ret res[Plan, str].err{"missing version"}; }
+    if (!tree.identifier(?plan.workload[0])) { ret res[Plan, str].err{"invalid workload ID"}; }
+    if (!tree.identifier(?plan.language[0])) { ret res[Plan, str].err{"invalid language ID"}; }
 
-    val goal: str = ?plan.goal[0];
-    if (!str_equals(goal, "strict") && !str_equals(goal, "idiomatic") && !str_equals(goal, "optimized")) {
-        ret res[Plan, str].err{"unsupported goal"};
-    }
+    if (!index.is_goal(?plan.goal[0]))                { ret res[Plan, str].err{"unsupported goal"}; }
     if (!str_equals(?plan.target[0], "linux-x86_64")) { ret res[Plan, str].err{"expected linux-x86_64"}; }
 
     val isa: str = ?plan.isa[0];
@@ -159,6 +149,24 @@ pub fun parse(src: *u8, len: usize) res[Plan, str] {
     }
     if (plan.threads != 1) { ret res[Plan, str].err{"expected one thread"}; }
     ret res[Plan, str].ok{plan};
+}
+
+# resolve only a source and workload belonging to the same specification revision
+# ---
+# heap:     arena for decoded workload IDs
+# snapshot: validated local checkout
+# p:        decoded plan
+# ret:      borrowed implementation or selection diagnostic
+pub fun resolve(heap: *A.Allocator, snapshot: *index.Snapshot, p: *Plan) res[*index.Implementation, str] {
+    val source: *index.Implementation = index.find(snapshot, ?p.language[0], ?p.kernel[0], p.version, ?p.goal[0]);
+    if (source == nil) { ret res[*index.Implementation, str].err{"no implementation for language, kernel, version and goal"}; }
+
+    val k: *index.Kernel = index.revision(snapshot, source.kernel, source.version);
+    if (k == nil) { ret res[*index.Implementation, str].err{"missing specification for implementation"}; }
+    if (!metadata.has_workload(heap, k.metadata, ?p.workload[0])) {
+        ret res[*index.Implementation, str].err{"unknown workload for this kernel version"};
+    }
+    ret res[*index.Implementation, str].ok{source};
 }
 
 # complete a test selection with its ISA, version and closing brace
@@ -200,4 +208,49 @@ test parse__profile {
     if (accepts("\"isa\":\"native\",\"version\":1.0}"))                  { ret 5; }
     if (accepts("\"isa\":\"native\",\"version\":2147483648}"))           { ret 6; }
     if (accepts("\"isa\":\"native\",\"version\":18446744073709551617}")) { ret 7; }
+}
+
+# require both the source and the workload in the selected revision
+test discovery__selection {
+    val unsupported: str =
+        \\{"schema":1,"kernel":"k","version":2,"workload":"w","language":"l",
+        \\ "goal":"faster","target":"linux-x86_64","isa":"native","threads":1}
+    ;
+    val invalid: res[Plan, str] = parse(unsupported, str_len(unsupported));
+    if (sel invalid.ok) { ret 1; }
+    val src: str =
+        \\{"schema":1,"kernel":"k","version":2,"workload":"w","language":"l",
+        \\ "goal":"strict","target":"linux-x86_64","isa":"native","threads":1}
+    ;
+    val parsed: res[Plan, str] = parse(src, str_len(src));
+    if (sel parsed.err) { ret 2; }
+    var p: Plan = parsed.ok;
+
+    var buf:   [32768]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 3; }
+    val spec: str =
+        \\{"schema":1,"name":"Example","kind":"task","categories":["example"],
+        \\ "summary":"Test","workloads":[{"id":"w","input":[],"expected":0}]}
+    ;
+    val data: res[*Value, str] = document.decode(?heap, spec);
+    if (sel data.err) { ret 4; }
+    var k:        index.Kernel         = index.Kernel{id: "k", version: 2, metadata: data.ok};
+    var row:      index.Implementation = index.Implementation{language: "l", kernel: "k", version: 2, goal: "strict"};
+    var snapshot: index.Snapshot;
+    snapshot.kernels.data         = ?k;
+    snapshot.kernels.len          = 1;
+    snapshot.implementations.data = ?row;
+    snapshot.implementations.len  = 1;
+
+    val found: res[*index.Implementation, str] = resolve(?heap, ?snapshot, ?p);
+    if (sel found.err)    { ret 5; }
+    if (found.ok != ?row) { ret 6; }
+    p.workload[0] = 'x';
+    val missing: res[*index.Implementation, str] = resolve(?heap, ?snapshot, ?p);
+    if (sel missing.ok)                                         { ret 7; }
+    if (index.find(?snapshot, "l", "k", 1, "strict") != nil)    { ret 8; }
+    if (index.find(?snapshot, "l", "k", 2, "optimized") != nil) { ret 9; }
 }

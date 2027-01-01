@@ -1,0 +1,450 @@
+use json.decode.value_string_decode;
+use json.error.JsonError;
+#[testing]
+use json.parse.parse;
+use J: json.value;
+use json.value.Value;
+use plindex_runner.tree.identifier;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.collections.set;
+use std.text.utf8;
+use std.types.bool.bool;
+use std.types.char.char_is_alnum;
+use std.types.char.char_is_alpha;
+use std.types.char.char_is_digit;
+use std.types.char.char_is_lower;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+
+# required language profile fields, with identity supplied by the directory
+# ---
+# schema:    profile format revision
+# name:      language display name
+# version:   release or dialect described by the claims
+# extension: source filename suffix without its dot
+# claims:    feature support statements for this release
+rec Profile {
+    schema:    *Value;
+    name:      str;
+    version:   str;
+    extension: str;
+    claims:    *Value;
+}
+
+# one feature support statement
+# ---
+# feature:  stable feature ID
+# support:  level of support for the feature
+# note:     scope and limitations of the claim
+# evidence: authoritative HTTPS citation
+rec Claim {
+    feature:  str;
+    support:  str;
+    note:     str;
+    evidence: str;
+}
+
+# required fields of a kernel specification revision
+# ---
+# schema:     metadata format revision
+# name:       kernel display name
+# kind:       whether the kernel fixes a task or an algorithm
+# categories: distinct classification IDs
+# summary:    outcome or algorithm under study
+# workloads:  named inputs and their reference results
+rec Specification {
+    schema:     *Value;
+    name:       str;
+    kind:       str;
+    categories: *Value;
+    summary:    str;
+    workloads:  *Value;
+}
+
+# one reference case in the specification
+# ---
+# id:       selection key within this revision
+# input:    instance in the kernel's own representation
+# expected: reference result for that instance
+rec Workload {
+    id:       str;
+    input:    *Value;
+    expected: *Value;
+}
+
+# match the whitespace used for blank fields and citation boundaries
+# ---
+# cp:  decoded Unicode scalar
+# ret: whether the scalar counts as whitespace
+fun whitespace(cp: u32) bool {
+    ret (cp >= 9 && cp <= 13) || (cp >= 28 && cp <= 32) || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000;
+}
+
+# decode a wire string without allowing NUL truncation
+# ---
+# heap:     arena for the terminated result
+# value:    parsed string including any JSON escapes
+# required: reject blank text in metadata but allow it in opaque workload data
+# ret:      decoded UTF-8 or nil for an invalid string or allocation failure
+fun text(heap: *A.Allocator, value: *Value, required: bool) str {
+    if (!J.value_is_string(value)) { ret nil; }
+    val cap: usize             = J.len_of(value);
+    val buf: res[*u8, A.Error] = A.allocate[u8](heap, cap + 1);
+    if (sel buf.err) { ret nil; }
+    val s: str                   = buf.ok;
+    val n: res[usize, JsonError] = value_string_decode(value, s, cap);
+    if (sel n.err) { ret nil; }
+    s[n.ok] = 0;
+
+    var nonblank: bool;
+    var i:        usize;
+    for (i < n.ok) {
+        var cp:    u32;
+        val width: usize = utf8.decode(?s[i], n.ok - i, ?cp);
+        if (width == 0 || cp == 0) { ret nil; }
+        if (!whitespace(cp))       { nonblank = 1; }
+        i = i + width;
+    }
+    if (required && !nonblank) { ret nil; }
+    ret s;
+}
+
+# resolve object keys before comparison so escapes cannot hide duplicates
+# ---
+# heap: arena for decoded keys
+# obj:  parsed object
+# i:    member position in source order
+# ret:  logical key or nil if it cannot be decoded
+fun key(heap: *A.Allocator, obj: *Value, i: usize) str {
+    val raw: opt[str] = J.value_key(obj, i);
+    if (sel raw.none) { ret nil; }
+    var name: Value = J.make_string(raw.some, J.value_key_len(obj, i));
+    ret text(heap, ?name, 0);
+}
+
+# look up a required field by its decoded name in a validated object
+# ---
+# heap: arena for decoding keys when the literal lookup misses
+# obj:  object with unique decoded keys
+# name: field name from the metadata schema
+# ret:  borrowed member value or nil if unavailable
+pub fun member(heap: *A.Allocator, obj: *Value, name: str) *Value {
+    if (obj == nil || !J.value_is_object(obj) || name == nil) { ret nil; }
+    val direct: opt[*Value] = J.value_find(obj, name, str_len(name));
+    if (sel direct.some) { ret direct.some; }
+
+    var i: usize;
+    for (i < J.value_count(obj)) {
+        val decoded: str = key(heap, obj, i);
+        if (decoded == nil) { ret nil; }
+        if (str_equals(decoded, name)) {
+            val child: opt[*Value] = J.value_get(obj, i);
+            if (sel child.some) { ret child.some; }
+            ret nil;
+        }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# bind exactly the named fields, decoding required text and borrowing other values
+# ---
+# T:    record defining the complete set of allowed keys
+# heap: arena for field names and text
+# obj:  candidate metadata object
+# row:  zeroed destination whose nil fields mark missing keys
+# ret:  whether all fields were supplied once with no extras
+fun fields[T](heap: *A.Allocator, obj: *Value, row: *T) bool {
+    if (!J.value_is_object(obj)) { ret 0; }
+    var i: usize;
+    for (i < J.value_count(obj)) {
+        val name: str = key(heap, obj, i);
+        if (name == nil) { ret 0; }
+        val child: opt[*Value] = J.value_get(obj, i);
+        if (sel child.none) { ret 0; }
+        var matched: bool;
+        $each f in $fields(T) {
+            if (str_equals(name, f.name)) {
+                if (row.[f] != nil) { ret 0; }
+                $if (f.type == str) { row.[f] = text(heap, child.some, 1); }
+                $or                 { row.[f] = child.some; }
+                if (row.[f] == nil) { ret 0; }
+                matched = 1;
+            }
+        }
+        if (!matched) { ret 0; }
+        i = i + 1;
+    }
+    $each f in $fields(T) {
+        if (row.[f] == nil) { ret 0; }
+    }
+    ret 1;
+}
+
+# keep names unique by decoded content rather than source spelling
+# ---
+# seen: names already used in this collection
+# name: candidate key or ID
+# ret:  whether a valid string was newly inserted
+fun add(seen: *set.Set[str], name: str) bool {
+    if (name == nil) { ret 0; }
+    val inserted: res[bool, A.Error] = set.insert[str](seen, name);
+    ret sel inserted.ok && inserted.ok;
+}
+
+# check a claim against the catalog support vocabulary
+# ---
+# level: decoded support level
+# ret:   whether the level is recognized
+fun support(level: str) bool {
+    ret str_equals(level, "native") || str_equals(level, "standard-library") || str_equals(level, "third-party") ||
+        str_equals(level, "partial") || str_equals(level, "experimental") || str_equals(level, "unsupported") || str_equals(level, "unknown");
+}
+
+# require HTTPS, a dotted host with an alphabetic suffix and an optional path
+# ---
+# url: decoded evidence reference
+# ret: whether the citation matches the catalog URL format
+fun citation(url: str) bool {
+    if (!str_starts_with(url, "https://")) { ret 0; }
+    var i:     usize = 8;
+    var label: usize = i;
+    for (url[i] != 0 && url[i] != '/') {
+        if (url[i] == '.') {
+            if (i == label) { ret 0; }
+            label = i + 1;
+        }
+        or (!char_is_alnum(url[i]) && url[i] != '-') { ret 0; }
+        i = i + 1;
+    }
+    if (label == 8 || label == i) { ret 0; }
+    for (label < i) {
+        if (!char_is_alpha(url[label])) { ret 0; }
+        label = label + 1;
+    }
+
+    val n: usize = str_len(url);
+    for (i < n) {
+        var cp:    u32;
+        val width: usize = utf8.decode(?url[i], n - i, ?cp);
+        if (width == 0 || whitespace(cp)) { ret 0; }
+        i = i + width;
+    }
+    ret 1;
+}
+
+# validate a language profile before using its source extension
+# ---
+# heap:    arena for decoded text and feature IDs
+# profile: parsed language.json root
+# ret:     dotless extension in the arena or a validation diagnostic
+pub fun language(heap: *A.Allocator, profile: *Value) res[str, str] {
+    var p: Profile;
+    if (!fields[Profile](heap, profile, ?p)) { ret res[str, str].err{"invalid language fields or blank profile text"}; }
+    if (J.value_number(p.schema) != 1)       { ret res[str, str].err{"expected language schema 1"}; }
+    var i: usize;
+    for (p.extension[i] != 0) {
+        if (!char_is_lower(p.extension[i]) && !char_is_digit(p.extension[i])) { ret res[str, str].err{"invalid source extension"}; }
+        i = i + 1;
+    }
+
+    if (!J.value_is_array(p.claims) || J.value_count(p.claims) == 0) { ret res[str, str].err{"expected nonempty claims array"}; }
+    var features: set.Set[str] = set.init[str](heap);
+    i = 0;
+    for (i < J.value_count(p.claims)) {
+        val item: opt[*Value] = J.value_get(p.claims, i);
+        if (sel item.none) { ret res[str, str].err{"missing claim"}; }
+        var c: Claim;
+        if (!fields[Claim](heap, item.some, ?c))                  { ret res[str, str].err{"invalid claim fields or blank claim text"}; }
+        if (!identifier(c.feature) || !add(?features, c.feature)) { ret res[str, str].err{"invalid or duplicate feature ID"}; }
+        if (!support(c.support))                                  { ret res[str, str].err{"unknown support level"}; }
+        if (!citation(c.evidence))                                { ret res[str, str].err{"invalid HTTPS evidence URL"}; }
+        i = i + 1;
+    }
+    ret res[str, str].ok{p.extension};
+}
+
+# preserve arbitrary JSON shapes while checking nested keys and strings
+# ---
+# heap:  arena for decoded strings and per-object key sets
+# value: input, reference result or descendant of either
+# ret:   whether all object keys are unique and all strings decode without NUL
+fun payload(heap: *A.Allocator, value: *Value) bool {
+    if (J.value_is_string(value)) { ret text(heap, value, 0) != nil; }
+    var keys: set.Set[str] = set.init[str](heap);
+    var i:    usize;
+    for (i < J.value_count(value)) {
+        if (J.value_is_object(value) && !add(?keys, key(heap, value, i))) { ret 0; }
+        val child: opt[*Value] = J.value_get(value, i);
+        if (sel child.none)             { ret 0; }
+        if (!payload(heap, child.some)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# verify the exact unsigned sum for sum-u32 v1
+# ---
+# w:   reference case with both input and expected fields present
+# ret: success or a diagnostic distinguishing bad input from a wrong result
+fun check_sum(w: *Workload) err[str] {
+    if (!J.value_is_array(w.input) || J.value_count(w.input) > 0xffffffff) { ret err[str].err{"invalid sum-u32 input"}; }
+
+    # at most 2^32 - 1 terms of at most 2^32 - 1 fit in u64
+    var sum: u64;
+    var i:   usize;
+    for (i < J.value_count(w.input)) {
+        val item: opt[*Value] = J.value_get(w.input, i);
+        if (sel item.none) { ret err[str].err{"missing sum-u32 term"}; }
+        val term: *Value = item.some;
+        if (!J.value_is_number(term) || J.value_is_float(term)) { ret err[str].err{"expected integer sum-u32 term"}; }
+        val n: i64 = J.value_number(term);
+        if (n < 0 || n > 0xffffffff) { ret err[str].err{"sum-u32 term out of range"}; }
+        sum = sum + n::u64;
+        i   = i + 1;
+    }
+    if (!J.value_is_number(w.expected) || J.value_is_float(w.expected) || J.value_number(w.expected) != sum) {
+        ret err[str].err{"incorrect sum-u32 result"};
+    }
+    ret err[str].ok{};
+}
+
+# validate a versioned kernel and its reference cases
+# ---
+# heap:    arena for decoded metadata and uniqueness checks
+# id:      kernel directory name
+# version: numeric revision from the version directory
+# data:    parsed kernel.json root
+# ret:     success or the first invalid metadata or workload diagnostic
+pub fun kernel(heap: *A.Allocator, id: str, version: i64, data: *Value) err[str] {
+    if (!identifier(id) || version < 1 || version > 2147483647) { ret err[str].err{"invalid kernel ID or version"}; }
+    var spec: Specification;
+    if (!fields[Specification](heap, data, ?spec)) { ret err[str].err{"invalid kernel fields or blank kernel text"}; }
+    if (J.value_number(spec.schema) != 1)          { ret err[str].err{"expected kernel schema 1"}; }
+    val task: bool = str_equals(spec.kind, "task");
+    if (!task && !str_equals(spec.kind, "algorithm")) { ret err[str].err{"unknown kernel kind"}; }
+    val sum: bool = str_equals(id, "sum-u32") && version == 1;
+    if (sum && !task) { ret err[str].err{"sum-u32 v1 must be a task"}; }
+
+    if (!J.value_is_array(spec.categories) || J.value_count(spec.categories) == 0) { ret err[str].err{"expected nonempty categories array"}; }
+    var categories: set.Set[str] = set.init[str](heap);
+    var i:          usize;
+    for (i < J.value_count(spec.categories)) {
+        val item: opt[*Value] = J.value_get(spec.categories, i);
+        if (sel item.none) { ret err[str].err{"missing category"}; }
+        val category: str = text(heap, item.some, 1);
+        if (!identifier(category) || !add(?categories, category)) { ret err[str].err{"invalid or duplicate category ID"}; }
+        i = i + 1;
+    }
+
+    if (!J.value_is_array(spec.workloads) || J.value_count(spec.workloads) == 0) { ret err[str].err{"expected nonempty workloads array"}; }
+    var workloads: set.Set[str] = set.init[str](heap);
+    i = 0;
+    for (i < J.value_count(spec.workloads)) {
+        val item: opt[*Value] = J.value_get(spec.workloads, i);
+        if (sel item.none) { ret err[str].err{"missing workload"}; }
+        var w: Workload;
+        if (!fields[Workload](heap, item.some, ?w))      { ret err[str].err{"invalid workload fields"}; }
+        if (!identifier(w.id) || !add(?workloads, w.id)) { ret err[str].err{"invalid or duplicate workload ID"}; }
+        if (sum) {
+            val checked: err[str] = check_sum(?w);
+            if (sel checked.err) { ret checked; }
+        }
+        or (!payload(heap, w.input) || !payload(heap, w.expected)) { ret err[str].err{"invalid workload string or duplicate JSON field"}; }
+        i = i + 1;
+    }
+    ret err[str].ok{};
+}
+
+# look up a plan selection in a validated specification
+# ---
+# heap: arena for decoded keys and workload IDs
+# data: kernel.json root already accepted by kernel
+# id:   workload ID from the plan
+# ret:  whether this revision defines the requested workload
+pub fun has_workload(heap: *A.Allocator, data: *Value, id: str) bool {
+    var spec: Specification;
+    if (!fields[Specification](heap, data, ?spec) || !J.value_is_array(spec.workloads)) { ret 0; }
+    var i: usize;
+    for (i < J.value_count(spec.workloads)) {
+        val item: opt[*Value] = J.value_get(spec.workloads, i);
+        if (sel item.none) { ret 0; }
+        var w: Workload;
+        if (!fields[Workload](heap, item.some, ?w)) { ret 0; }
+        if (str_equals(w.id, id))                   { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# compare decoded fields and citations rather than their escaped wire spelling
+test language__decoded_fields {
+    var buf:   [32768]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 8; }
+
+    val src: str =
+        \\{"schema":1,"name":"Example","version":"1","extension":"e\u0078","claims":[
+        \\  {"feature":"wide","support":"partial","note":"See docs","evidence":"https://example.org/ref"}]}
+    ;
+    var doc: res[J.Document, JsonError] = parse(src, str_len(src), ?heap);
+    if (sel doc.err) { ret 1; }
+    val accepted: res[str, str] = language(?heap, J.document_root(?doc.ok));
+    if (sel accepted.err)               { ret 2; }
+    if (!str_equals(accepted.ok, "ex")) { ret 3; }
+    val duplicate: str =
+        \\{"schema":1,"name":"Example","n\u0061me":"Other","version":"1","extension":"ex","claims":[
+        \\  {"feature":"wide","support":"partial","note":"See docs","evidence":"https://example.org/ref"}]}
+    ;
+    var bad: res[J.Document, JsonError] = parse(duplicate, str_len(duplicate), ?heap);
+    if (sel bad.err) { ret 4; }
+    val rejected: res[str, str] = language(?heap, J.document_root(?bad.ok));
+    if (sel rejected.ok)                                                       { ret 5; }
+    if (citation("https://example.org/a b") || citation("http://example.org")) { ret 6; }
+}
+
+# check carries and guard the arithmetic rule by kernel identity and revision
+test kernel__versioned_sum {
+    var buf:   [32768]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 8; }
+
+    val src: str =
+        \\{"schema":1,"name":"Sum","kind":"task","categories":["integer"],"summary":"Add","workloads":[
+        \\  {"id":"empty","input":[],"expected":0},
+        \\  {"id":"c\u0061rry","input":[4294967295,1],"expected":4294967296}]}
+    ;
+    var doc: res[J.Document, JsonError] = parse(src, str_len(src), ?heap);
+    if (sel doc.err) { ret 1; }
+    val data:  *Value   = J.document_root(?doc.ok);
+    val valid: err[str] = kernel(?heap, "sum-u32", 1, data);
+    if (sel valid.err)                                                             { ret 2; }
+    if (!has_workload(?heap, data, "carry") || has_workload(?heap, data, "other")) { ret 3; }
+
+    val other: str =
+        \\{"schema":1,"name":"Other","kind":"task","categories":["integer"],"summary":"Test","workloads":[
+        \\  {"id":"one","input":[1],"expected":1.0}]}
+    ;
+    var sample: res[J.Document, JsonError] = parse(other, str_len(other), ?heap);
+    if (sel sample.err) { ret 4; }
+    val root:    *Value   = J.document_root(?sample.ok);
+    val invalid: err[str] = kernel(?heap, "sum-u32", 1, root);
+    if (sel invalid.ok) { ret 5; }
+    val future: err[str] = kernel(?heap, "sum-u32", 2, root);
+    if (sel future.err) { ret 6; }
+    val generic: err[str] = kernel(?heap, "other", 1, root);
+    if (sel generic.err) { ret 7; }
+}

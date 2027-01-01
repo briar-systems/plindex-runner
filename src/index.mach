@@ -1,0 +1,377 @@
+# shared discovery for a local plindex checkout
+
+use json.value.Value;
+use plindex_runner.document;
+use plindex_runner.metadata;
+use plindex_runner.tree;
+use plindex_runner.tree.Entry;
+use A: std.allocator;
+use std.collections.sort;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_equals;
+use std.types.string.str_index_char;
+use std.types.string.str_len;
+use std.types.string.str_region_equals;
+
+# number of implementation goals defined by plan v1
+pub val GOAL_COUNT: usize = 3;
+
+# goal IDs in methodology order
+pub val GOALS: [GOAL_COUNT]str = [GOAL_COUNT]str{"strict", "idiomatic", "optimized"};
+
+# a language and its claims
+# ---
+# id:      language directory name
+# profile: validated language.json root
+pub rec Language {
+    id:      str;
+    profile: *Value;
+}
+
+# a single specification revision
+# ---
+# id:       kernel directory name
+# version:  positive revision number
+# spec:     slash-separated relative path to spec.md
+# metadata: validated kernel.json root
+pub rec Kernel {
+    id:       str;
+    version:  i64;
+    spec:     str;
+    metadata: *Value;
+}
+
+# one source for a selectable goal
+# ---
+# language: owning language ID
+# kernel:   implemented kernel ID
+# version:  implemented revision
+# goal:     source filename without its extension
+# source:   slash-separated relative path to the source
+# code:     unescaped UTF-8 source, including original line endings
+pub rec Implementation {
+    language: str;
+    kernel:   str;
+    version:  i64;
+    goal:     str;
+    source:   str;
+    code:     str;
+}
+
+# immutable inventory sharing the lifetime of the caller's arena
+# ---
+# languages:       ordered by ID
+# kernels:         ordered by ID and numeric version
+# implementations: ordered by language, kernel, numeric version and goal
+pub rec Snapshot {
+    languages:       Vector[Language];
+    kernels:         Vector[Kernel];
+    implementations: Vector[Implementation];
+}
+
+# state used only while materializing a snapshot
+# ---
+# heap:     arena for inputs and derived values
+# root:     local checkout
+# snapshot: inventory under construction
+rec Builder {
+    heap:     *A.Allocator;
+    root:     str;
+    snapshot: Snapshot;
+}
+
+# read JSON before applying the file's schema
+# ---
+# b:    discovery state
+# file: relative metadata path
+# ret:  document root or path-qualified diagnostic
+fun read_json(b: *Builder, file: str) res[*Value, str] {
+    val text: res[str, str] = tree.read(b.heap, b.root, file);
+    if (sel text.err) { ret res[*Value, str].err{text.err}; }
+    val data: res[*Value, str] = document.decode(b.heap, text.ok);
+    if (sel data.err) { ret res[*Value, str].err{tree.at(b.heap, file, data.err)}; }
+    ret data;
+}
+
+# bind the two required files by exact name, including on case-insensitive volumes
+# ---
+# b:       discovery state
+# id:      kernel ID
+# version: parsed revision number
+# dir:     relative directory path
+# files:   sorted directory entries
+# ret:     success or the reason this revision is incomplete
+fun add_spec(b: *Builder, id: str, version: i64, dir: str, files: Vector[Entry]) err[str] {
+    if (files.len != 2 || !str_equals(files.data[0].name, "kernel.json") || !str_equals(files.data[1].name, "spec.md")) {
+        ret err[str].err{tree.at(b.heap, dir, "expected exactly kernel.json and spec.md")};
+    }
+    val file: str              = files.data[0].relative;
+    val data: res[*Value, str] = read_json(b, file);
+    if (sel data.err) { ret err[str].err{data.err}; }
+    val valid: err[str] = metadata.kernel(b.heap, id, version, data.ok);
+    if (sel valid.err) { ret err[str].err{tree.at(b.heap, file, valid.err)}; }
+
+    val spec: str           = files.data[1].relative;
+    val text: res[str, str] = tree.read(b.heap, b.root, spec);
+    if (sel text.err) { ret err[str].err{text.err}; }
+    val row:   Kernel              = Kernel{id: id, version: version, spec: spec, metadata: data.ok};
+    val added: res[usize, A.Error] = vector.push[Kernel](?b.snapshot.kernels, row);
+    if (sel added.err) { ret err[str].err{A.message(added.err)}; }
+    ret err[str].ok{};
+}
+
+# match a whole plan goal or a filename stem without allocating a copy
+# ---
+# name: decoded plan goal or source filename
+# len:  length of the goal in bytes
+# ret:  canonical goal ID or nil
+fun match_goal(name: str, len: usize) str {
+    var i: usize = 0;
+    for (i < GOAL_COUNT) {
+        if (str_region_equals(name, 0, len, GOALS[i])) { ret GOALS[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# check a decoded selection against the same goals as discovery
+# ---
+# goal: complete goal ID
+# ret:  whether plan v1 allows the goal
+pub fun is_goal(goal: str) bool {
+    ret match_goal(goal, str_len(goal)) != nil;
+}
+
+# split only at the first dot so a second suffix cannot disguise another source
+# ---
+# name:      source filename
+# extension: exact suffix from the language profile
+# ret:       goal ID or diagnostic
+fun goal_id(name: str, extension: str) res[str, str] {
+    val dot: opt[usize] = str_index_char(name, '.');
+    if (sel dot.none)                                { ret res[str, str].err{"missing source extension"}; }
+    if (!str_equals(?name[dot.some + 1], extension)) { ret res[str, str].err{"source extension differs from language.json"}; }
+    val goal: str = match_goal(name, dot.some);
+    if (goal == nil) { ret res[str, str].err{"unsupported goal"}; }
+    ret res[str, str].ok{goal};
+}
+
+# resolve against the complete set of specifications before reading source
+# ---
+# snapshot: inventory with all kernel revisions loaded
+# id:       kernel ID
+# version:  exact revision
+# ret:      matching kernel or nil
+pub fun revision(snapshot: *Snapshot, id: str, version: i64) *Kernel {
+    var i: usize = 0;
+    for (i < snapshot.kernels.len) {
+        val k: *Kernel = ?snapshot.kernels.data[i];
+        if (k.version == version && str_equals(k.id, id)) { ret k; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# canonical version names and an exact extension make each filename map to a unique goal
+# ---
+# b:         discovery state
+# language:  language ID
+# extension: validated suffix
+# k:         matching specification
+# files:     all entries in the implementation revision
+# ret:       success or the first invalid source
+fun add_sources(b: *Builder, language: str, extension: str, k: *Kernel, files: Vector[Entry]) err[str] {
+    var i: usize = 0;
+    for (i < files.len) {
+        val file: Entry         = files.data[i];
+        val goal: res[str, str] = goal_id(file.name, extension);
+        if (sel goal.err) { ret err[str].err{tree.at(b.heap, file.relative, goal.err)}; }
+        val text: res[str, str] = tree.read(b.heap, b.root, file.relative);
+        if (sel text.err) { ret err[str].err{text.err}; }
+        val row: Implementation = Implementation{
+            language: language, kernel: k.id, version: k.version,
+            goal:     goal.ok, source: file.relative, code: text.ok
+        };
+        val added: res[usize, A.Error] = vector.push[Implementation](?b.snapshot.implementations, row);
+        if (sel added.err) { ret err[str].err{A.message(added.err)}; }
+        i = i + 1;
+    }
+    ret err[str].ok{};
+}
+
+# both sides of the tree use the same kernel and revision naming rules
+# ---
+# b:         discovery state
+# kernel:    kernel directory
+# language:  language ID for implementations, nil for specifications
+# extension: validated suffix for implementations
+# ret:       success or the first invalid revision
+fun versions(b: *Builder, kernel: Entry, language: str, extension: str) err[str] {
+    if (!tree.identifier(kernel.name)) { ret err[str].err{tree.at(b.heap, kernel.relative, "invalid kernel ID")}; }
+    val dirs: res[Vector[Entry], str] = tree.children(b.heap, b.root, kernel.relative);
+    if (sel dirs.err) { ret err[str].err{dirs.err}; }
+    var i: usize = 0;
+    for (i < dirs.ok.len) {
+        val dir:     Entry = dirs.ok.data[i];
+        val version: i64   = tree.version(dir.name);
+        if (version == 0) { ret err[str].err{tree.at(b.heap, dir.relative, "invalid version directory")}; }
+        val files: res[Vector[Entry], str] = tree.children(b.heap, b.root, dir.relative);
+        if (sel files.err) { ret err[str].err{files.err}; }
+        var added: err[str];
+        if (language == nil) {
+            added = add_spec(b, kernel.name, version, dir.relative, files.ok);
+        }
+        or {
+            val k: *Kernel = revision(?b.snapshot, kernel.name, version);
+            if (k == nil) { ret err[str].err{tree.at(b.heap, dir.relative, "no matching kernel specification")}; }
+            added = add_sources(b, language, extension, k, files.ok);
+        }
+        if (sel added.err) { ret added; }
+        i = i + 1;
+    }
+    ret err[str].ok{};
+}
+
+# validate the profile before interpreting any sibling source filenames
+# ---
+# b:   discovery state
+# dir: language directory
+# ret: success or the first invalid profile or implementation
+fun add_language(b: *Builder, dir: Entry) err[str] {
+    if (!tree.identifier(dir.name)) { ret err[str].err{tree.at(b.heap, dir.relative, "invalid language ID")}; }
+    val entries: res[Vector[Entry], str] = tree.children(b.heap, b.root, dir.relative);
+    if (sel entries.err) { ret err[str].err{entries.err}; }
+    var i: usize = 0;
+    for (i < entries.ok.len && !str_equals(entries.ok.data[i].name, "language.json")) { i = i + 1; }
+    if (i == entries.ok.len) { ret err[str].err{tree.at(b.heap, dir.relative, "missing language.json")}; }
+    val profile: usize            = i;
+    val file:    str              = entries.ok.data[profile].relative;
+    val data:    res[*Value, str] = read_json(b, file);
+    if (sel data.err) { ret err[str].err{data.err}; }
+    val extension: res[str, str] = metadata.language(b.heap, data.ok);
+    if (sel extension.err) { ret err[str].err{tree.at(b.heap, file, extension.err)}; }
+    val row:   Language            = Language{id: dir.name, profile: data.ok};
+    val added: res[usize, A.Error] = vector.push[Language](?b.snapshot.languages, row);
+    if (sel added.err) { ret err[str].err{A.message(added.err)}; }
+
+    i = 0;
+    for (i < entries.ok.len) {
+        if (i != profile) {
+            val loaded: err[str] = versions(b, entries.ok.data[i], dir.name, extension.ok);
+            if (sel loaded.err) { ret loaded; }
+        }
+        i = i + 1;
+    }
+    ret err[str].ok{};
+}
+
+# order revisions numerically rather than by the spelling of their directories
+# ---
+# a:   left kernel
+# b:   right kernel
+# ret: order by kernel ID and version
+fun kernel_order(a: *Kernel, b: *Kernel) i64 {
+    val by_id: i64 = str_compare(a.id, b.id);
+    if (by_id != 0) { ret by_id; }
+    ret a.version - b.version;
+}
+
+# order selections by their IDs, not by the punctuation of the source path
+# ---
+# a:   left implementation
+# b:   right implementation
+# ret: order by language, kernel, version and goal
+fun implementation_order(a: *Implementation, b: *Implementation) i64 {
+    val language: i64 = str_compare(a.language, b.language);
+    if (language != 0) { ret language; }
+    val kernel: i64 = str_compare(a.kernel, b.kernel);
+    if (kernel != 0)            { ret kernel; }
+    if (a.version != b.version) { ret a.version - b.version; }
+    ret str_compare(a.goal, b.goal);
+}
+
+# discover a stationary local tree, retaining all data until the arena is released
+# ---
+# heap: caller-owned arena for the snapshot and diagnostics
+# root: checkout containing spec and impl
+# ret:  complete sorted snapshot or a diagnostic, never a partial inventory
+pub fun load(heap: *A.Allocator, root: str) res[Snapshot, str] {
+    val checked: res[str, str] = tree.checkout(heap, root);
+    if (sel checked.err) { ret res[Snapshot, str].err{checked.err}; }
+    var b: Builder = Builder{heap: heap, root: checked.ok};
+    b.snapshot.languages       = vector.init[Language](heap);
+    b.snapshot.kernels         = vector.init[Kernel](heap);
+    b.snapshot.implementations = vector.init[Implementation](heap);
+
+    val specs: res[Vector[Entry], str] = tree.children(heap, b.root, "spec");
+    if (sel specs.err) { ret res[Snapshot, str].err{specs.err}; }
+    var i: usize = 0;
+    for (i < specs.ok.len) {
+        val loaded: err[str] = versions(?b, specs.ok.data[i], nil, nil);
+        if (sel loaded.err) { ret res[Snapshot, str].err{loaded.err}; }
+        i = i + 1;
+    }
+    sort.sort_by[Kernel](b.snapshot.kernels.data, b.snapshot.kernels.len, kernel_order);
+
+    val languages: res[Vector[Entry], str] = tree.children(heap, b.root, "impl");
+    if (sel languages.err) { ret res[Snapshot, str].err{languages.err}; }
+    i = 0;
+    for (i < languages.ok.len) {
+        val loaded: err[str] = add_language(?b, languages.ok.data[i]);
+        if (sel loaded.err) { ret res[Snapshot, str].err{loaded.err}; }
+        i = i + 1;
+    }
+    sort.sort_by[Implementation](b.snapshot.implementations.data, b.snapshot.implementations.len, implementation_order);
+    ret res[Snapshot, str].ok{b.snapshot};
+}
+
+# look up the exact selection without constructing or opening a path
+# ---
+# snapshot: loaded inventory
+# language: language ID
+# kernel:   kernel ID
+# version:  specification revision
+# goal:     goal ID
+# ret:      borrowed implementation or nil when absent
+pub fun find(snapshot: *Snapshot, language: str, kernel: str, version: i64, goal: str) *Implementation {
+    var i: usize = 0;
+    for (i < snapshot.implementations.len) {
+        val row: *Implementation = ?snapshot.implementations.data[i];
+        if (row.version == version && str_equals(language, row.language) && str_equals(kernel, row.kernel) && str_equals(goal, row.goal)) {
+            ret row;
+        }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# require the exact profile suffix and only the three plan goals
+test discovery__goals {
+    val strict: res[str, str] = goal_id("strict.c", "c");
+    if (sel strict.err)                                                                     { ret 1; }
+    if (!str_equals(strict.ok, "strict") || !is_goal("idiomatic") || !is_goal("optimized")) { ret 2; }
+    val extra: res[str, str] = goal_id("faster.c", "c");
+    if (sel extra.ok) { ret 3; }
+    val suffix: res[str, str] = goal_id("strict.cc", "c");
+    if (sel suffix.ok) { ret 4; }
+    val second: res[str, str] = goal_id("strict.other.c", "c");
+    if (sel second.ok) { ret 5; }
+}
+
+# numeric revision order takes priority over both the path and the goal
+test discovery__ordering {
+    val a: Kernel = Kernel{id: "k", version: 2};
+    val b: Kernel = Kernel{id: "k", version: 10};
+    if (kernel_order(?a, ?b) >= 0) { ret 1; }
+    val first: Implementation = Implementation{language: "l", kernel: "k", version: 2, goal: "strict"};
+    val next:  Implementation = Implementation{language: "l", kernel: "k", version: 10, goal: "idiomatic"};
+    if (implementation_order(?first, ?next) >= 0) { ret 2; }
+}

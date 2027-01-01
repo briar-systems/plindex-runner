@@ -1,0 +1,96 @@
+# strict JSON input for tree metadata
+
+use json.error.JsonError;
+use json.parse.parse;
+use json.scan;
+use json.value;
+use json.value.Document;
+use json.value.Value;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.types.bool.bool;
+use std.types.char.char_is_digit;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# check spellings lost by the parser, which permits leading zeros and wraps integers
+# ---
+# src: syntactically parsed JSON text
+# ret: whether numbers are unambiguous and strings contain no raw control bytes
+fun exact_tokens(src: str) bool {
+    var p: scan.Parser = scan.Parser{src: src, len: str_len(src)};
+    for (p.pos < p.len) {
+        val c: u8 = src[p.pos];
+        if (c == '"') {
+            var raw:   Value;
+            var i:     usize          = p.pos + 1;
+            val token: err[JsonError] = scan.parse_string(?p, ?raw);
+            if (sel token.err) { ret 0; }
+            for (i < p.pos - 1) {
+                if (src[i] < 32) { ret 0; }
+                i = i + 1;
+            }
+        }
+        or (c == '-' || char_is_digit(c)) {
+            var i:     usize = p.pos;
+            var limit: u64   = 9223372036854775807;
+            if (c == '-') {
+                i     = i + 1;
+                limit = limit + 1;
+            }
+            if (src[i] == '0' && char_is_digit(src[i + 1])) { ret 0; }
+            var number: Value;
+            val token:  err[JsonError] = scan.parse_number(?p, ?number);
+            if (sel token.err)                 { ret 0; }
+            if (value.value_is_float(?number)) { cnt; }
+            var n: u64 = 0;
+            for (i < p.pos) {
+                val digit: u64 = (src[i] - '0')::u64;
+                if (n > (limit - digit) / 10) { ret 0; }
+                n = n * 10 + digit;
+                i = i + 1;
+            }
+        }
+        or { p.pos = p.pos + 1; }
+    }
+    ret 1;
+}
+
+# retain the document alongside the input bytes borrowed by its values
+# ---
+# heap: snapshot arena
+# src:  UTF-8 text in the same arena
+# ret:  stable root or diagnostic
+pub fun decode(heap: *A.Allocator, src: str) res[*Value, str] {
+    val parsed: res[Document, JsonError] = parse(src, str_len(src), heap);
+    if (sel parsed.err)     { ret res[*Value, str].err{"cannot parse JSON document"}; }
+    if (!exact_tokens(src)) { ret res[*Value, str].err{"invalid JSON string or number out of range"}; }
+    val doc: res[*Document, A.Error] = A.allocate[Document](heap, 1);
+    if (sel doc.err) { ret res[*Value, str].err{A.message(doc.err)}; }
+    @doc.ok = parsed.ok;
+    val root: *Value = value.document_root(doc.ok);
+    # json.parse preserves all members, including duplicates, for metadata validation
+    ret res[*Value, str].ok{root};
+}
+
+# catch any parser change that would hide duplicates or silently wrap input
+test discovery__json {
+    var buf:   [32768]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], 32768);
+    if (sel made.err) { ret 1; }
+    val clean: res[*Value, str] = decode(?heap, "[{\"id\":1},{\"id\":2}]");
+    if (sel clean.err) { ret 2; }
+    val dup: res[*Value, str] = decode(?heap, "{\"id\":1,\"id\":2}");
+    if (sel dup.err)                    { ret 3; }
+    if (value.value_count(dup.ok) != 2) { ret 6; }
+    val wrapped: res[*Value, str] = decode(?heap, "{\"schema\":18446744073709551617}");
+    if (sel wrapped.ok) { ret 4; }
+    val zero: res[*Value, str] = decode(?heap, "[01]");
+    if (sel zero.ok) { ret 5; }
+}
