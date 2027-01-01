@@ -1,0 +1,22 @@
+use std.types.char.char_is_digit;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.view.View;
+
+# accept decimal digits only, never a placeholder, scaled value or overflow
+# ---
+# field: unsigned decimal field
+# ret:   unsigned value if present and representable
+pub fun decimal(field: View) opt[u64] {
+    if (field.len == 0) { ret opt[u64].none{}; }
+    var n: u64;
+    var i: usize;
+    for (i < field.len) {
+        if (!char_is_digit(field.data[i])) { ret opt[u64].none{}; }
+        val digit: u64 = (field.data[i] - '0')::u64;
+        if (n > (~0u64 - digit) / 10) { ret opt[u64].none{}; }
+        n = n * 10 + digit;
+        i = i + 1;
+    }
+    ret opt[u64].some{n};
+}
