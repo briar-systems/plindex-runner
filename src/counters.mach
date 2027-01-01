@@ -4,9 +4,9 @@ use plindex_runner.evidence;
 use plindex_runner.evidence.Files;
 use plindex_runner.evidence.make;
 use plindex_runner.local.step;
+use plindex_runner.numbers.decimal;
 use plindex_runner.tree;
 use std.types.bool.bool;
-use std.types.char.char_is_digit;
 use std.types.char.char_is_space;
 use std.types.option.opt;
 use std.types.result.res;
@@ -44,24 +44,6 @@ fun take(rest: *View, sep: u8) View {
     for (start < end && char_is_space(data[start])) { start = start + 1; }
     for (start < end && char_is_space(data[end - 1])) { end = end - 1; }
     ret view(?data[start], end - start);
-}
-
-# accept decimal digits only, never a placeholder, scaled value or overflow
-# ---
-# field: trimmed count or event run time
-# ret:   unsigned value if present and representable
-fun decimal(field: View) opt[u64] {
-    if (field.len == 0) { ret opt[u64].none{}; }
-    var n: u64;
-    var i: usize;
-    for (i < field.len) {
-        if (!char_is_digit(field.data[i])) { ret opt[u64].none{}; }
-        val digit: u64 = (field.data[i] - '0')::u64;
-        if (n > (~0u64 - digit) / 10) { ret opt[u64].none{}; }
-        n = n * 10 + digit;
-        i = i + 1;
-    }
-    ret opt[u64].some{n};
 }
 
 # require one unambiguous row that ran for the full enabled interval

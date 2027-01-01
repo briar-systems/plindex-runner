@@ -1,0 +1,277 @@
+# read-only calculator for a single matched observation matrix
+
+use plindex_runner.numbers.decimal;
+use plindex_runner.scoring;
+use plindex_runner.scoring.Rule;
+use plindex_runner.tree;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.format;
+use std.io.writer;
+#[testing]
+use std.text.string.str_dup;
+use std.types.bool.bool;
+#[testing]
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+#[testing]
+use std.types.string.str_contains;
+use std.types.string.str_equals;
+use std.types.string.str_view;
+
+# maximum number of candidate columns per matrix
+val LIMIT: usize = 64;
+
+# one tab-separated row borrowed from the private input buffer
+# ---
+# fields: identifiers or numeric fields terminated in place
+# count:  populated fields
+rec Row {
+    fields: [LIMIT + 4]str;
+    count:  usize;
+}
+
+# split the next row, rejecting empty fields and retaining exact row widths
+# ---
+# rest: remaining writable text, advanced past this row
+# row:  receives up to four metadata fields and one value per language
+# ret:  whether the row was nonempty and well formed
+fun next(rest: *str, row: *Row) bool {
+    var p: str = @rest;
+    row.count = 0;
+    for {
+        if (row.count == LIMIT + 4) { ret 0; }
+        var n: usize;
+        for (p[n] != 0 && p[n] != '\t' && p[n] != '\n') { n = n + 1; }
+        if (n == 0) { ret 0; }
+        row.fields[row.count] = p;
+        row.count             = row.count + 1;
+        val separator: u8 = p[n];
+        p[n] = 0;
+        if (separator == 0) {
+            @rest = ?p[n];
+            ret 1;
+        }
+        p = ?p[n + 1];
+        if (separator == '\n') {
+            @rest = p;
+            ret 1;
+        }
+    }
+}
+
+# emit a complete comparison in language ID order, not arbitrary tie order
+# ---
+# w:         buffered calculation
+# header:    edition, scope and ordered language IDs
+# dimension: metric family or overall
+# task:      task ID or a dash for an aggregate
+# scores:    nullable millipoints in header order
+# ret:       whether every write succeeded
+fun emit(w: *writer.Writer, header: *Row, dimension: str, task: str, scores: *opt[u64]) bool {
+    val count: usize = header.count - 2;
+    var i:     usize;
+    for (i < count) {
+        val language: str      = header.fields[2 + i];
+        val value:    opt[u64] = scores[i];
+        var line:     res[usize, format.FormatError];
+        if (sel value.some) {
+            val points: u64 = value.some;
+            line = format.format(w, "\n{}\t{}\t{}\t{}.{:03}\t{}", dimension, task, language,
+                points / 1000, points % 1000, scoring.rank(scores, count, points));
+        }
+        or                { line = format.format(w, "\n{}\t{}\t{}\tna\tna", dimension, task, language); }
+        if (sel line.err) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# read a shared rule and anchor once, then score every observation in the row
+# ---
+# row:    validated width and identifiers
+# scores: output in language order
+# ret:    nil on success or the first invalid field's diagnostic
+fun evaluate(row: *Row, scores: *opt[u64]) str {
+    val name: str  = row.fields[0];
+    val cost: bool = str_equals(name, "runtime") || str_equals(name, "build") || str_equals(name, "memory");
+    var rule: Rule;
+    if (str_equals(row.fields[2], "lower"))                    { rule = Rule.lower{}; }
+    or (str_equals(row.fields[2], "higher"))                   { rule = Rule.higher{}; }
+    or (str_equals(row.fields[2], "coverage"))                 { rule = Rule.coverage{}; }
+    or                                                         { ret "expected lower, higher or coverage"; }
+    if (cost && !sel rule.lower)                               { ret "balanced costs require lower"; }
+    if (str_equals(name, "portability") && !sel rule.coverage) { ret "portability requires coverage"; }
+    val anchor: opt[u64] = decimal(str_view(row.fields[3]));
+    if (sel anchor.none)  { ret "invalid reference"; }
+    if (anchor.some == 0) { ret "reference must be positive"; }
+    var i: usize;
+    for (i < row.count - 4) {
+        val text: str = row.fields[4 + i];
+        scores[i] = opt[u64].none{};
+        if (!str_equals(text, "na")) {
+            val x: opt[u64] = decimal(str_view(text));
+            if (sel x.none)          { ret "expected an unsigned observation or na"; }
+            if (cost && x.some == 0) { ret "balanced costs must be positive"; }
+            scores[i] = scoring.cell(rule, anchor.some, x.some);
+            if (sel scores[i].none) { ret "coverage exceeds required total"; }
+        }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# calculate in one pass over sorted dimensions with one row of lookahead
+# ---
+# heap:   report arena
+# source: private writable matrix consumed by the parser
+# ret:    complete illustrative scorecard or diagnostic, never a partial ranking
+fun report(heap: *A.Allocator, source: str) res[str, str] {
+    var header: Row;
+    if (!next(?source, ?header) || header.count < 3 || header.count > LIMIT + 2 ||
+        !str_equals(header.fields[0], "balanced-v1") || !tree.identifier(header.fields[1])) {
+        ret res[str, str].err{"expected balanced-v1, one scope ID and 1 to 64 language IDs"};
+    }
+    val count: usize = header.count - 2;
+    var i:     usize = 2;
+    for (i < header.count) {
+        if (!tree.identifier(header.fields[i]) || (i > 2 && str_compare(header.fields[i - 1], header.fields[i]) >= 0)) {
+            ret res[str, str].err{"expected unique language IDs in ascending order"};
+        }
+        i = i + 1;
+    }
+
+    var buffer: writer.Memory;
+    var w:      writer.Writer                  = writer.memory_growing(?buffer, heap);
+    val intro:  res[usize, format.FormatError] = format.format(?w,
+        "CALCULATION ONLY\tbalanced-v1\t{}\ndimension\ttask\tlanguage\tpoints\trank", header.fields[1]);
+    if (sel intro.err) { ret res[str, str].err{format.message(intro.err)}; }
+
+    var runtime: [LIMIT]opt[u64];
+    var build:   [LIMIT]opt[u64];
+    var memory:  [LIMIT]opt[u64];
+    var scores:  [LIMIT]opt[u64];
+    var row:     Row;
+    if (!next(?source, ?row)) { ret res[str, str].err{"expected a nonempty observation matrix"}; }
+    var cells: usize;
+    for {
+        val dimension: str = row.fields[0];
+        if (!tree.identifier(dimension) || str_equals(dimension, "overall") || str_equals(dimension, "balanced-v1")) {
+            ret res[str, str].err{"invalid or reserved dimension"};
+        }
+        var totals:   [LIMIT]scoring.Total;
+        var required: usize;
+        var previous: str = "";
+        for (str_equals(dimension, row.fields[0])) {
+            if (cells == 256)           { ret res[str, str].err{"at most 256 cells per matrix"}; }
+            if (row.count != count + 4) { ret res[str, str].err{"expected one observation per language"}; }
+            val task: str = row.fields[1];
+            if (!tree.identifier(task) || str_compare(previous, task) >= 0) {
+                ret res[str, str].err{"expected unique task IDs in ascending order within each dimension"};
+            }
+            previous = task;
+            val reason: str = evaluate(?row, ?scores[0]);
+            if (reason != nil)                                   { ret res[str, str].err{tree.at(heap, task, reason)}; }
+            if (!emit(?w, ?header, dimension, task, ?scores[0])) { ret res[str, str].err{"cannot write cell scores"}; }
+            i = 0;
+            for (i < count) {
+                scoring.add(?totals[i], scores[i]);
+                i = i + 1;
+            }
+            required = required + 1;
+            cells    = cells + 1;
+            if (source[0] == 0) {
+                row.count = 0;
+                brk;
+            }
+            if (!next(?source, ?row)) { ret res[str, str].err{"invalid row or empty field"}; }
+        }
+
+        i = 0;
+        for (i < count) {
+            scores[i] = scoring.mean(totals[i], required);
+            i         = i + 1;
+        }
+        if (!emit(?w, ?header, dimension, "-", ?scores[0])) { ret res[str, str].err{"cannot write dimension scores"}; }
+        if (str_equals(dimension, "runtime"))               { runtime = scores; }
+        or (str_equals(dimension, "build"))                 { build = scores; }
+        or (str_equals(dimension, "memory"))                { memory = scores; }
+        if (row.count == 0)                                 { brk; }
+        if (str_compare(dimension, row.fields[0]) >= 0)     { ret res[str, str].err{"expected ascending dimension IDs"}; }
+    }
+
+    i = 0;
+    for (i < count) {
+        scores[i] = scoring.balanced(runtime[i], build[i], memory[i]);
+        i         = i + 1;
+    }
+    if (!emit(?w, ?header, "overall", "-", ?scores[0])) { ret res[str, str].err{"cannot write overall scores"}; }
+    ret res[str, str].ok{writer.memory_text(?buffer)};
+}
+
+# calculate from an explicit matrix, never a worker or lab export
+# ---
+# heap: arena holding both input and output
+# file: regular UTF-8 TSV file
+# ret:  calculation or diagnostic
+pub fun replay(heap: *A.Allocator, file: str) res[str, str] {
+    val input: res[str, str] = tree.read(heap, "", file);
+    if (sel input.err) { ret input; }
+    ret report(heap, input.ok);
+}
+
+#[testing]
+# copy a fixture so the parser never writes to static data
+# ---
+# heap:  fixture arena
+# input: literal TSV matrix
+# ret:   scorecard or input diagnostic
+fun sample(heap: *A.Allocator, input: str) res[str, str] {
+    val copy: res[str, A.Error] = str_dup(heap, input);
+    if (sel copy.err) { ret res[str, str].err{A.message(copy.err)}; }
+    ret report(heap, copy.ok);
+}
+
+test report__matched_scores_ties_and_incomplete_evidence {
+    var buf:   [65536]u8;
+    var heap:  A.Allocator;
+    var state: fixed.FixedState;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 1; }
+    val result: res[str, str] = sample(?heap, "balanced-v1\tdemo\ta\tb\tc\td\nbuild\tapp\tlower\t10\t10\t10\t10\t10\nmemory\tapp\tlower\t10\t20\t20\t20\t20\nportability\tplatforms\tcoverage\t4\t0\t4\tna\t1\nruntime\tx\tlower\t10\t5\t5\t10\tna\nruntime\ty\tlower\t20\t10\t10\t10\t10");
+    if (sel result.err)                                                                                                                     { ret 2; }
+    if (!str_contains(result.ok, "overall\t-\ta\t541.667\t1\noverall\t-\tb\t541.667\t1\noverall\t-\tc\t500.000\t3\noverall\t-\td\tna\tna")) { ret 3; }
+    if (!str_contains(result.ok, "runtime\t-\tc\t583.334\t3\nruntime\t-\td\tna\tna"))                                                       { ret 4; }
+    if (!str_contains(result.ok, "portability\t-\ta\t0.000\t3"))                                                                            { ret 5; }
+    if (!str_contains(result.ok, "runtime\ty\td\t666.667\t1"))                                                                              { ret 6; }
+}
+
+test report__rejects_mismatched_or_invalid_rows {
+    var buf:   [32768]u8;
+    var heap:  A.Allocator;
+    var state: fixed.FixedState;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], $length_of(buf));
+    if (sel made.err) { ret 1; }
+    val invalid: [8]str = [8]str{
+        "balanced-v1\tdemo\ta\ta\nbuild\tapp\tlower\t10\t1\t1",
+        "balanced-v1\tdemo\ta\nbuild\tapp\tlower\t10\t1\nbuild\tapp\tlower\t10\t2",
+        "balanced-v1\tdemo\ta\nbuild\tapp\tlower\t10\t1\nbalanced-v1\tother\ta",
+        "balanced-v1\tdemo\ta\nbuild\tapp\tlower\t10\t1\t2",
+        "balanced-v1\tdemo\ta\nbuild\tapp\tlower\t10\t0",
+        "balanced-v1\tdemo\ta\nruntime\tapp\thigher\t10\t1",
+        "balanced-v1\tdemo\ta\nsyntax\tapp\tlower\t0\tna",
+        "balanced-v1\tdemo\ta\nmemory\tapp\tlower\t10\t18446744073709551616"
+    };
+    var i: usize;
+    for (i < $length_of(invalid)) {
+        fixed.reset(?state);
+        val result: res[str, str] = sample(?heap, invalid[i]);
+        if (sel result.ok) { ret 2; }
+        i = i + 1;
+    }
+}
