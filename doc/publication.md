@@ -1,0 +1,7 @@
+# Publication contract (design)
+
+A campaign manifest identifies immutable inputs, policies, runner, host, qualification log and schedule. A measurement references that campaign plus the exact kernel/version, workload, dataset, goal, source and build identities, thread placement, runtime and metric. Each sample carries round, order, process, phase, raw value/unit and disposition with reason. A failure remains visible and is not a zero. Summaries reference their sample set and analysis revision.
+
+Publish machine-readable manifests, raw sample tables, calibration records, verification outputs, build and execution commands, dependency locks, input generators, source snapshots and artifact digests. Preserve raw disassembly and symbols from **the measured executable**, not a display rebuild. Attach debug line maps, optimization reports and IR where possible. For JIT code record runtime, tier, capture method and whether a separate instrumented run was necessary. Never pass an instrumented capture off as timed code.
+
+Validate referential integrity and replay analysis before making a snapshot public. Address each artifact by content and include size, media type, license and provenance. Supply reproduction instructions. Append corrections with reasons and links to superseded publications. The site and third-party tools should read the same public evidence. No private database is authoritative.

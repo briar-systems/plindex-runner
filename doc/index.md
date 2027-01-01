@@ -1,0 +1,13 @@
+# PLI measurement laboratory
+
+The [public catalog](https://github.com/briar-systems/plindex) defines what to compute. This repository defines how to measure it. The website consumes immutable publications and must never need an active lab. Anyone should be able to inspect or independently reproduce a campaign without private services.
+
+**Implemented boundary:** read a [plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) selection and print a dry run. No compilation, clock changes, hardware qualification, execution, statistics or publication. A successful plan is not approval to run.
+
+**Design for later phases:**
+
+1. [Freeze a campaign and qualify its machine](qualification.md).
+2. [Build, verify and measure matched implementations](protocol.md).
+3. [Publish the data behind every observation](publication.md).
+
+First target: Linux x86_64 bare metal. Later add Linux on ARM, Windows and Darwin as distinct adapters with their own controls and qualification evidence. A portable runner build does not imply qualified measurement support.

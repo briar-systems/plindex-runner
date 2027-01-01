@@ -1,0 +1,51 @@
+use plindex_runner.plan;
+use std.allocator;
+use std.allocator.page;
+use std.collections.vector;
+use fs: std.filesystem;
+use std.format.FormatError;
+use std.print;
+use std.runtime;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# print one validated selection without running the kernel
+# ---
+# argc: argument count including the program name
+# argv: program name, plan subcommand and path
+# ret:  zero on success, two for usage errors or one on failure
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (argc != 3 || !str_equals(argv[1], "plan")) {
+        print.eprintln("usage: plindex_runner plan <plan.json>");
+        ret 2;
+    }
+
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) {
+        print.eprintln("cannot initialize allocator");
+        ret 1;
+    }
+    var input: res[vector.Vector[u8], fs.FsError] = fs.read_bytes(?a, argv[2]);
+    if (sel input.err) {
+        print.eprintlnf("cannot read plan: {}", argv[2]);
+        ret 1;
+    }
+    fin { vector.dnit[u8](?input.ok); }
+
+    val parsed: res[plan.Plan, str] = plan.parse(input.ok.data, input.ok.len);
+    if (sel parsed.err) {
+        print.eprintlnf("invalid plan: {}", parsed.err);
+        ret 1;
+    }
+    val p:       *plan.Plan              = ?parsed.ok;
+    val written: res[usize, FormatError] = print.printlnf(
+        "dry run: schema={} kernel={} version={} workload={} language={} goal={} target={} isa={} threads={}",
+        p.schema, ?p.kernel[0], p.version, ?p.workload[0], ?p.language[0], ?p.goal[0], ?p.target[0], ?p.isa[0], p.threads);
+    if (sel written.err) { ret 1; }
+    ret 0;
+}
