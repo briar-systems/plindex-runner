@@ -2,7 +2,7 @@
 
 The [public catalog](https://github.com/briar-systems/plindex) defines what to compute. This repository defines how to measure it. The website consumes immutable publications and must never need an active lab. Anyone should be able to inspect or independently reproduce a campaign without private services.
 
-**Implemented boundary:** read a [plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) selection and print a dry run. No compilation, clock changes, hardware qualification, execution, statistics or publication. A successful plan is not approval to run.
+**Implemented boundary:** [discover a local tree](discovery.md), resolve a [plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) selection and print a dry run. No compilation, clock changes, hardware qualification, execution, statistics or publication. A successful plan is not approval to run.
 
 **Design for later phases:**
 

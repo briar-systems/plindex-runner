@@ -1,21 +1,20 @@
 # plindex-runner
 
-`plan` validates one [Plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) file and prints the selection as a dry run. It does not build, run or measure kernels.
+Discover a local [plindex](https://github.com/briar-systems/plindex) checkout and resolve a benchmark plan to an actual source file. Both operations are read-only. Neither builds, runs or measures a submission.
 
-## Try the catalog example
+## Quickstart
 
-With Mach 8.29 or newer in the 8.x series and [plindex](https://github.com/briar-systems/plindex) checked out beside this directory:
+With mach 8.30.0 and `plindex` checked out beside this directory:
 
 ```sh
 mach dep pull .
 mach build .
-mach run . -- plan ../plindex/examples/plan.json
+mach run . -- discover ../plindex
+mach run . -- plan ../plindex/examples/plan.json ../plindex
 ```
 
-```text
-dry run: schema=1 kernel=sum-u32 version=1 workload=edge language=c goal=strict target=linux-x86_64 isa=x86-64-v1 threads=1
-```
+`discover` validates the [directory layout](https://github.com/briar-systems/plindex/blob/main/doc/layout.md) and prints a deterministic inventory. `plan` also checks all nine [Plan v1](https://github.com/briar-systems/plindex/blob/main/doc/plan.md) fields and requires a matching workload and implementation. The example selects `impl/c/sum-u32/v1/strict.c` for `edge`.
 
-The runner requires all nine fields exactly once and rejects unknown fields. It supports one thread on `linux-x86_64` with `x86-64-v1` through `x86-64-v4` or `native`. The goal must be `strict`, `idiomatic` or `optimized`. The catalog checks whether the IDs exist and belong together. A valid selection does not qualify the host or authorize execution.
+The dry run supports one thread on `linux-x86_64` with `x86-64-v1` through `x86-64-v4` or `native`. A valid selection does not qualify the host or authorize execution.
 
-The CLI exits with `0` on success, `1` for a rejected plan or I/O failure and `2` for incorrect usage. Run `mach test .` for unit tests. See the [lab design](doc/index.md) for the planned measurement process.
+Exit status is `0` on success, `1` for invalid data or I/O failure and `2` for incorrect usage. Run `mach test .` for unit tests. See the [lab design](doc/index.md) for the planned measurement process.
