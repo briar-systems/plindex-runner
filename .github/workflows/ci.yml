@@ -28,5 +28,10 @@ jobs:
           echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
       - run: mach dep pull .
       - run: mach fmt --check .
+      - name: Check the runner-owned driver without linking submissions
+        run: |
+          for symbol in sum_u32 count_nonzero_u32 linear_search_zero_u32; do
+            gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -DKERNEL="$symbol" -DCALLS=256 harness/u32.c
+          done
       - run: mach build .
       - run: mach test . --all

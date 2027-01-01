@@ -1,5 +1,7 @@
 use plindex_runner.index;
+use plindex_runner.local;
 use plindex_runner.plan;
+use plindex_runner.rounds;
 use plindex_runner.tree;
 use A: std.allocator;
 use std.allocator.arena;
@@ -92,7 +94,21 @@ fun example_root(heap: *A.Allocator, file: str) str {
     ret root.ok;
 }
 
-# share one discovery pass and one arena across either command
+# write a local report only on success
+# ---
+# result: completed report or diagnostic
+# ret:    process exit status
+fun show(result: res[str, str]) i64 {
+    if (sel result.err) {
+        print.eprintln(result.err);
+        ret 1;
+    }
+    val written: res[usize, FormatError] = print.printlnf("{}", result.ok);
+    if (sel written.err) { ret 1; }
+    ret 0;
+}
+
+# require a distinct opt-in before any source can reach a compiler
 # ---
 # argc: argument count including the program name
 # argv: command and paths
@@ -101,8 +117,10 @@ fun example_root(heap: *A.Allocator, file: str) str {
 fun main(argc: i64, argv: **u8) i64 {
     val discover:    bool = argc == 3 && str_equals(argv[1], "discover");
     val select_plan: bool = (argc == 3 || argc == 4) && str_equals(argv[1], "plan");
-    if (!discover && !select_plan) {
-        print.eprintln("usage: plindex_runner discover <root>\n       plindex_runner plan <plan.json> [<root>]");
+    val replay:      bool = argc == 3 && str_equals(argv[1], "analyze");
+    val reviewed:    bool = argc == 7 && (str_equals(argv[1], "verify") || str_equals(argv[1], "local")) && str_equals(argv[2], "--reviewed");
+    if (!discover && !select_plan && !reviewed && !replay) {
+        print.eprintln("usage: plindex_runner discover <root>\n       plindex_runner plan <plan.json> [<root>]\n       plindex_runner verify|local --reviewed <root> <kernel> <goal> <new-dir>\n       plindex_runner analyze <dir>\nverify and local execute code without a sandbox. Never use untrusted submissions.");
         ret 2;
     }
 
@@ -126,8 +144,9 @@ fun main(argc: i64, argv: **u8) i64 {
         ret 1;
     }
 
+    if (replay) { ret show(rounds.analyze(?heap, argv[2])); }
     var root: str = argv[2];
-    if (argc == 4) { root = argv[3]; }
+    if (reviewed || argc == 4) { root = argv[3]; }
     or (select_plan) {
         root = example_root(?heap, argv[2]);
         if (root == nil) {
@@ -141,5 +160,6 @@ fun main(argc: i64, argv: **u8) i64 {
         ret 1;
     }
     if (discover) { ret inventory(?loaded.ok); }
+    if (reviewed) { ret show(local.reviewed(?heap, ?loaded.ok, argv[4], argv[5], argv[6], str_equals(argv[1], "local"))); }
     ret dry_run(?heap, ?loaded.ok, argv[2]);
 }
