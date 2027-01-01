@@ -9,6 +9,8 @@ use A: std.allocator;
 use std.collections.sort;
 use std.collections.vector;
 use std.collections.vector.Vector;
+#[testing]
+use std.runtime;
 use std.types.bool.bool;
 use std.types.error.err;
 use std.types.option.opt;
