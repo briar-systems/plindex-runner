@@ -11,7 +11,6 @@ use std.print;
 use std.runtime;
 use std.types.bool.bool;
 use std.types.error.err;
-use std.types.path;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -80,20 +79,6 @@ fun dry_run(heap: *A.Allocator, snapshot: *index.Snapshot, file: str) i64 {
     ret 0;
 }
 
-# infer the checkout only for plans in its examples directory
-# ---
-# heap: command arena
-# file: plan path
-# ret:  checkout root or nil when an explicit root is needed
-fun example_root(heap: *A.Allocator, file: str) str {
-    val examples: res[str, A.Error] = path.parent(heap, file);
-    if (sel examples.err)                                    { ret nil; }
-    if (!str_equals(path.filename(examples.ok), "examples")) { ret nil; }
-    val root: res[str, A.Error] = path.parent(heap, examples.ok);
-    if (sel root.err) { ret nil; }
-    ret root.ok;
-}
-
 # write a local report only on success
 # ---
 # result: completed report or diagnostic
@@ -116,11 +101,11 @@ fun show(result: res[str, str]) i64 {
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
     val discover:    bool = argc == 3 && str_equals(argv[1], "discover");
-    val select_plan: bool = (argc == 3 || argc == 4) && str_equals(argv[1], "plan");
+    val select_plan: bool = argc == 4 && str_equals(argv[1], "plan");
     val replay:      bool = argc == 3 && str_equals(argv[1], "analyze");
     val reviewed:    bool = argc == 7 && (str_equals(argv[1], "verify") || str_equals(argv[1], "local")) && str_equals(argv[2], "--reviewed");
     if (!discover && !select_plan && !reviewed && !replay) {
-        print.eprintln("usage: plindex_runner discover <root>\n       plindex_runner plan <plan.json> [<root>]\n       plindex_runner verify|local --reviewed <root> <kernel> <goal> <new-dir>\n       plindex_runner analyze <dir>\nverify and local execute code without a sandbox. Never use untrusted submissions.");
+        print.eprintln("usage: plindex_runner discover <root>\n       plindex_runner plan <plan.json> <root>\n       plindex_runner verify|local --reviewed <root> <kernel> <goal> <new-dir>\n       plindex_runner analyze <dir>\nverify and local execute code without a sandbox. Never use untrusted submissions.");
         ret 2;
     }
 
@@ -146,14 +131,8 @@ fun main(argc: i64, argv: **u8) i64 {
 
     if (replay) { ret show(rounds.analyze(?heap, argv[2])); }
     var root: str = argv[2];
-    if (reviewed || argc == 4) { root = argv[3]; }
-    or (select_plan) {
-        root = example_root(?heap, argv[2]);
-        if (root == nil) {
-            print.eprintln("provide <root> for plans outside examples/");
-            ret 2;
-        }
-    }
+    if (reviewed || select_plan) { root = argv[3]; }
+
     val loaded: res[index.Snapshot, str] = index.load(?heap, root);
     if (sel loaded.err) {
         print.eprintlnf("discovery failed: {}", loaded.err);
