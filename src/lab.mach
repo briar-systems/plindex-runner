@@ -6,10 +6,9 @@ use plindex_runner.evidence;
 use plindex_runner.evidence.Files;
 use plindex_runner.evidence.make;
 use plindex_runner.evidence.store;
+use plindex_runner.host.step;
 use plindex_runner.index;
 use plindex_runner.launch;
-use plindex_runner.local.step;
-use plindex_runner.metadata;
 use plindex_runner.rounds;
 use plindex_runner.tree;
 use plindex_runner.workers;
@@ -90,11 +89,10 @@ fun sample(f: *Files, lang: str, round: usize, expected: str, whole: bool) i64 {
 # ---
 # f:       private evidence directory with staged original sources
 # spec:    validated task and fixtures
-# symbol:  allowlisted operation
 # goal:    implementation goal
 # context: execution boundary
 # ret:     readable report or first diagnostic
-fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str) res[str, str] {
+fun measure(f: *Files, spec: *index.Kernel, goal: str, context: str) res[str, str] {
     val whole: bool             = str_equals(context, "end-to-end");
     val order: [ROUNDS][3]usize = schedule();
     store(f, "schedule.csv", "round,first,second,third\n", 0);
@@ -103,17 +101,29 @@ fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str
         store(f, "schedule.csv", make(f, "{},{},{},{}\n", i + 1, LANGS[order[i][0]], LANGS[order[i][1]], LANGS[order[i][2]]), 1);
         i = i + 1;
     }
-    val fixtures: str = workload.fixtures(f, symbol, spec.metadata);
+    val fixtures: str = workload.fixtures(f, spec.call, spec.metadata);
+    if (str_equals(context, "emit")) {
+        if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+        workers.stage(f, spec.call, 0, 0);
+        if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+        ret res[str, str].ok{make(f, "Native sources and verification frame: {}", f.dir)};
+    }
     if (f.failed != nil) { ret res[str, str].err{f.failed}; }
-    val expected: str = workload.batch(f, symbol);
-    workers.build(f, symbol, context);
+    val expected: str = workload.batch(f, spec.call);
+    if (f.failed != nil) { ret res[str, str].err{f.failed}; }
+    workers.build(f, spec.call, context);
     i = 0;
     for (i < 3 && f.failed == nil) {
+        if (spec.call.output) { step(f, "cp fixtures.payload payload.expected"); }
         verify(f, LANGS[i], "fixtures", fixtures);
+        if (spec.call.output) { step(f, "cp batch.payload payload.expected"); }
         verify(f, LANGS[i], "batch", expected);
+        step(f, make(f, "timeout -k 2 60 ./{}.bin clock >{}.clock.ns", LANGS[i], LANGS[i]));
         i = i + 1;
     }
 
+    if (spec.call.output) { step(f, "cmp batch.payload payload.expected && sha256sum payload.expected >>SHA256SUMS"); }
+    step(f, "timeout -k 2 60 ./c.bin resolution >clock-resolution.ns && sha256sum *.clock.ns clock-resolution.ns >>SHA256SUMS");
     var times: [3][ROUNDS]i64;
     i = 0;
     for (i < ROUNDS && f.failed == nil) {
@@ -127,7 +137,7 @@ fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str
     }
     if (f.failed != nil) { ret res[str, str].err{f.failed}; }
 
-    var report: str = make(f, "UNQUALIFIED lab-u32-v1 | {} v1 | {} | {} | {} rounds | {} x {} u32\n", spec.id, goal, context, ROUNDS, workload.CALLS, workload.WIDTH);
+    var report: str = make(f, "UNQUALIFIED lab-native-v2 | {} v1 | {} | {} | {} rounds | {} x {} {}\n", spec.id, goal, context, ROUNDS, workload.CALLS, workload.WIDTH, spec.call.element);
     var table:  str = HEADER;
     i = 0;
     for (i < 3 && f.failed == nil) {
@@ -142,7 +152,7 @@ fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str
         var ordered: [ROUNDS]i64 = times[i];
         sort.sort[i64](?ordered[0], ROUNDS);
         val median: i64 = (ordered[ROUNDS / 2 - 1] + ordered[ROUNDS / 2]) / 2;
-        val row:    str = make(f, "lab-u32-v1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", spec.id, goal, context, lang, workload.CALLS, workload.WIDTH, median, ordered[0], ordered[ROUNDS - 1], events, samples);
+        val row:    str = make(f, "lab-native-v2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", spec.id, goal, context, lang, workload.CALLS, workload.WIDTH, median, ordered[0], ordered[ROUNDS - 1], events, samples);
         table  = make(f, "{}{}", table, row);
         report = make(f, "{}{}\t{} ns/batch median [{}..{}]\n", report, lang, median, ordered[0], ordered[ROUNDS - 1]);
         i      = i + 1;
@@ -158,21 +168,24 @@ fun measure(f: *Files, spec: *index.Kernel, symbol: str, goal: str, context: str
 # ---
 # heap:     command arena
 # snapshot: discovered source tree
-# kernel:   version one u32 operation
+# kernel:   version one operation
 # goal:     common implementation goal
 # dir:      new private directory
-# context:  execution boundary
+# context:  execution boundary or emit for inspection only
 # ret:      completed report or diagnostic
 pub fun reviewed(heap: *A.Allocator, snapshot: *index.Snapshot, kernel: str, goal: str, dir: str, context: str) res[str, str] {
     $if ($mach.build.sys != $mach.sys.linux || $mach.build.arch != $mach.arch.x86_64) {
-        ret res[str, str].err{"lab requires Linux x86-64"};
+        if (!str_equals(context, "emit")) { ret res[str, str].err{"lab requires Linux x86-64"}; }
+        $if ($mach.build.sys != $mach.sys.darwin || $mach.build.arch != $mach.arch.aarch64) {
+            ret res[str, str].err{"emit requires Linux x86-64 or Darwin AArch64"};
+        }
     }
-    if (!str_equals(context, "native") && !str_equals(context, "isolated") && !str_equals(context, "interop") && !str_equals(context, "end-to-end")) {
+    if (!str_equals(context, "emit") && !str_equals(context, "native") && !str_equals(context, "isolated") && !str_equals(context, "interop") && !str_equals(context, "end-to-end")) {
         ret res[str, str].err{"expected native, isolated, interop or end-to-end"};
     }
-    val symbol: str           = metadata.u32_symbol(kernel, 1);
-    val spec:   *index.Kernel = index.revision(snapshot, kernel, 1);
-    if (symbol == nil || spec == nil || !index.is_goal(goal)) { ret res[str, str].err{"unsupported kernel v1 or goal"}; }
+
+    val spec: *index.Kernel = index.revision(snapshot, kernel, 1);
+    if (spec == nil || spec.call.symbol == nil || !index.is_goal(goal)) { ret res[str, str].err{"unsupported kernel v1 or goal"}; }
     val c:    *index.Implementation = index.find(snapshot, "c", kernel, 1, goal);
     val rust: *index.Implementation = index.find(snapshot, "rust", kernel, 1, goal);
     val m:    *index.Implementation = index.find(snapshot, "mach", kernel, 1, goal);
@@ -182,13 +195,13 @@ pub fun reviewed(heap: *A.Allocator, snapshot: *index.Snapshot, kernel: str, goa
     val created: err[io.Error] = fs.create_dir(dir, 448);
     if (sel created.err) { ret res[str, str].err{tree.at(heap, dir, io.kind_name(created.err.kind))}; }
     var f: Files = Files{heap: heap, dir: dir};
-    store(?f, "selection.txt", make(?f, "unqualified lab-u32-v1\n{}\n{}\n{}\n{}\n{}\n{}\n", context, goal, spec.spec, c.source, rust.source, m.source), 0);
+    store(?f, "selection.txt", make(?f, "unqualified lab-native-v2\n{}\n{}\n{}\n{}\n{}\n{}\n", context, goal, spec.spec, c.source, rust.source, m.source), 0);
     store(?f, "kernel.json", spec.json, 0);
     store(?f, "spec.md", spec.contract, 0);
     store(?f, "original.c", c.code, 0);
     store(?f, "original.rs", rust.code, 0);
     store(?f, "original.mach", m.code, 0);
-    ret measure(?f, spec, symbol, goal, context);
+    ret measure(?f, spec, goal, context);
 }
 
 # all six orders occur twice and no round repeats a language

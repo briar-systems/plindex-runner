@@ -1,0 +1,279 @@
+use std.allocator;
+use std.allocator.page;
+use std.chrono.time;
+use fs: std.filesystem;
+use std.format.FormatError;
+use io: std.io.error;
+use std.io.reader;
+use std.io.stream;
+use std.io.stream.File;
+use std.memory;
+use std.print;
+use std.runtime;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str_equals;
+
+# maximum rows per batch
+val MAX_ROWS: u64 = 256;
+
+# maximum padded row length in elements
+val MAX_WIDTH: u64 = 65536;
+
+# bytes reserved at either end of each output row
+val GUARD: u64 = 16;
+
+# prepared arguments for one call
+# ---
+# values: first element of the padded row, even when empty
+# n:      logical length excluding padding
+# out:    first byte past the left guard, or nil for input-only rows
+rec Row {
+    values: *Element;
+    n:      u64;
+    out:    *u8;
+}
+
+# storage for a single validated frame
+# ---
+# count:   number of rows
+# width:   padded stride in elements
+# rows:    arguments passed to pli_batch
+# buffers: disjoint spans in one guarded allocation
+rec Batch {
+    count:   u64;
+    width:   u64;
+    rows:    [MAX_ROWS]Row;
+    buffers: [MAX_ROWS]*u8;
+}
+
+# keep the bounded input and its snapshot off the stack
+var original: [MAX_ROWS * MAX_WIDTH]Element;
+var values:   [MAX_ROWS * MAX_WIDTH]Element;
+
+# read a complete field, including short reads from a pipe
+# ---
+# file:  source stream
+# dst:   destination
+# bytes: required byte count
+# ret:   complete read
+fun input(file: File, dst: ptr, bytes: u64) u1 {
+    var r:   reader.Reader         = stream.reader(file);
+    val got: err[reader.ReadError] = reader.read_exact(?r, dst, bytes);
+    ret sel got.ok;
+}
+
+# distinguish exact EOF from trailing bytes and read errors
+# ---
+# file: stream just past the expected frame
+# ret:  clean end of stream
+fun at_end(file: File) u1 {
+    var extra: u8;
+    val got:   res[usize, io.Error] = stream.read(file, ?extra, 1);
+    ret sel got.ok && got.ok == 0;
+}
+
+# decode one native little-endian frame and check all padding
+# ---
+# b:   destination for dimensions and prepared arguments
+# ret: exactly one complete, valid batch
+fun prepare(b: *Batch) u1 {
+    var header: [2]u32;
+    if (!input(stream.STDIN, ?header[0], $size_of([2]u32))) { ret 0; }
+    val count: u64 = header[0]::u64;
+    val width: u64 = header[1]::u64;
+    if (count == 0 || count > MAX_ROWS || width == 0 || width > MAX_WIDTH) { ret 0; }
+
+    var lengths: [MAX_ROWS]u32;
+    if (!input(stream.STDIN, ?lengths[0], count * $size_of(u32)))                                       { ret 0; }
+    if (!input(stream.STDIN, ?original[0], count * width * $size_of(Element)) || !at_end(stream.STDIN)) { ret 0; }
+
+    b.count = count;
+    b.width = width;
+    memory.copy[Element](?values[0], ?original[0], count * width);
+    var i: u64;
+    for (i < count) {
+        val n: u64 = lengths[i]::u64;
+        if (n > width) { ret 0; }
+        val row: *Element = ?values[i * width];
+        if (!memory.raw_is_zero(?row[n], (width - n) * $size_of(Element))) { ret 0; }
+        b.rows[i] = Row{values: row, n: n};
+        i         = i + 1;
+    }
+    ret 1;
+}
+
+$if (OUTPUT) {
+    # snapshot the runner's complete guarded rows before the first call
+    var expected: [MAX_ROWS * (MAX_WIDTH + 2 * GUARD)]u8;
+
+    # use the same contiguous guarded layout as the other generated workers
+    # ---
+    # b:   validated batch
+    # a:   allocator for guarded rows
+    # ret: all references and buffers ready
+    fun outputs(b: *Batch, a: *allocator.Allocator) u1 {
+        val opened: res[File, io.Error] = fs.open("payload.expected");
+        if (sel opened.err) { ret 0; }
+        var file: File = opened.ok;
+        fin { stream.close(?file); }
+        val stride: u64 = b.width + 2 * GUARD;
+        if (!input(file, ?expected[0], b.count * stride) || !at_end(file)) { ret 0; }
+
+        val buf: res[*u8, allocator.Error] = allocator.allocate[u8](a, b.count * stride);
+        if (sel buf.err) { ret 0; }
+        var i: u64;
+        for (i < b.count) {
+            b.buffers[i]  = ?buf.ok[i * stride];
+            b.rows[i].out = ?buf.ok[i * stride + GUARD];
+            i             = i + 1;
+        }
+        ret 1;
+    }
+
+    # restore both guards and the unused suffix, clearing only the logical span
+    # ---
+    # b: prepared batch
+    fun reset(b: *Batch) {
+        var i: u64;
+        for (i < b.count) {
+            memory.raw_fill(b.buffers[i], 0xA5, b.width + 2 * GUARD);
+            memory.raw_zero(b.rows[i].out, b.rows[i].n);
+            i = i + 1;
+        }
+    }
+}
+
+# check every input element and every output byte, including guards and padding
+# ---
+# b:   completed batch
+# ret: unchanged input and exact output
+fun valid(b: *Batch) u1 {
+    if (!memory.equal[Element](?original[0], ?values[0], b.count * b.width)) { ret 0; }
+    $if (OUTPUT) {
+        val stride: u64 = b.width + 2 * GUARD;
+        var i:      u64;
+        for (i < b.count) {
+            if (!memory.raw_equal(b.buffers[i], ?expected[i * stride], stride)) { ret 0; }
+            i = i + 1;
+        }
+    }
+    ret 1;
+}
+
+# notify the runner and wait for its one-byte acknowledgement
+# ---
+# events:  outgoing stream
+# replies: incoming stream
+# event:   ready or done byte
+# ret:     complete exchange with the expected reply
+fun exchange(events: File, replies: File, event: u8) u1 {
+    val sent: res[usize, io.Error] = stream.write(events, ?event, 1);
+    if (sel sent.err) { ret 0; }
+    var reply: u8;
+    ret sent.ok == 1 && input(replies, ?reply, 1) && reply == 'G';
+}
+
+# bracket one batch or an empty control interval with identical exchanges
+# ---
+# b:       prepared batch
+# results: destination for measured returns
+# control: skip the measured call
+# ret:     both events acknowledged
+fun counters(b: *Batch, results: *u64, control: u1) u1 {
+    val created: res[File, io.Error] = fs.create("events", 0o600);
+    if (sel created.err) { ret 0; }
+    var events: File = created.ok;
+    fin { stream.close(?events); }
+    val opened: res[File, io.Error] = fs.open("replies");
+    if (sel opened.err) { ret 0; }
+    var replies: File = opened.ok;
+    fin { stream.close(?replies); }
+
+    if (!exchange(events, replies, 'R')) { ret 0; }
+    if (!control)                        { pli_batch(?b.rows[0], b.count, results); }
+    ret exchange(events, replies, 'D');
+}
+
+# process one frame and report only checked results
+# ---
+# argc: argument count including program name
+# argv: program name and mode
+# ret:  zero only after validation and successful output
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (argc != 2) { ret 1; }
+    if (str_equals(argv[1], "clock")) {
+        var i: u64;
+        for (i < 1024) {
+            val start: time.InstantClock = time.instant();
+            if (sel start.err) { ret 1; }
+            val elapsed: time.Elapsed = time.elapsed(start.ok);
+            if (sel elapsed.err) { ret 1; }
+            val line: res[usize, FormatError] = print.printlnf("{}", elapsed.ok);
+            if (sel line.err) { ret 1; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+    val sample:  u1 = str_equals(argv[1], "sample");
+    val control: u1 = str_equals(argv[1], "control");
+    val counted: u1 = control || str_equals(argv[1], "counters");
+    val warmup:  u1 = sample || counted;
+    if (!warmup && !str_equals(argv[1], "verify") && !str_equals(argv[1], "end-to-end")) { ret 1; }
+
+    var b: Batch;
+    if (!prepare(?b)) { ret 1; }
+    $if (OUTPUT) {
+        var a:    allocator.Allocator;
+        val made: err[allocator.Error] = page.make(?a);
+        if (sel made.err)     { ret 1; }
+        if (!outputs(?b, ?a)) { ret 1; }
+        fin { allocator.deallocate[u8](?a, b.buffers[0], b.count * (b.width + 2 * GUARD)); }
+        reset(?b);
+    }
+
+    var warm:    [MAX_ROWS]u64;
+    var results: [MAX_ROWS]u64;
+    if (warmup) {
+        pli_batch(?b.rows[0], b.count, ?warm[0]);
+        if (!valid(?b)) { ret 1; }
+        $if (OUTPUT)    { reset(?b); }
+    }
+
+    var ns: i64;
+    if (sample) {
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) { ret 1; }
+        pli_batch(?b.rows[0], b.count, ?results[0]);
+        val elapsed: time.Elapsed = time.elapsed(start.ok);
+        if (sel elapsed.err) { ret 1; }
+        ns = elapsed.ok;
+        if (ns <= 0) { ret 1; }
+    }
+    or (counted) {
+        if (!counters(?b, ?results[0], control)) { ret 1; }
+    }
+    or {
+        pli_batch(?b.rows[0], b.count, ?results[0]);
+    }
+
+    if (control) { results = warm; }
+    or {
+        if (!valid(?b))                                                   { ret 1; }
+        if (warmup && !memory.equal[u64](?warm[0], ?results[0], b.count)) { ret 1; }
+    }
+
+    var i: u64;
+    for (i < b.count) {
+        val line: res[usize, FormatError] = print.printlnf("{}", results[i]);
+        if (sel line.err) { ret 1; }
+        i = i + 1;
+    }
+    if (sample) {
+        val line: res[usize, FormatError] = print.eprintlnf("{}", ns);
+        if (sel line.err) { ret 1; }
+    }
+    ret 0;
+}

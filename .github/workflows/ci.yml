@@ -32,8 +32,15 @@ jobs:
         run: |
           for symbol in sum_u32 count_nonzero_u32 linear_search_zero_u32; do
             gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -DKERNEL="$symbol" -DCALLS=256 harness/u32.c
-            gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -DKERNEL="$symbol" -DINTEROP drivers/c/u32.c
           done
-          mach fmt --check drivers/mach/u32.mach
+          for shape in "uint32_t 0" "uint8_t 1"; do
+            set -- $shape
+            {
+              echo '#include "clock.h"'
+              echo "typedef $1 Element; enum { OUTPUT = $2 };"
+              cat drivers/c/runtime.c
+            } | gcc -Ihost/posix -std=c11 -Wall -Wextra -Werror -x c -fsyntax-only -
+          done
+          mach fmt --check drivers/mach/runtime.mach
       - run: mach build .
       - run: mach test . --all

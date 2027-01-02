@@ -7,6 +7,7 @@ use plindex_runner.evidence;
 use plindex_runner.evidence.Files;
 use plindex_runner.evidence.make;
 use plindex_runner.evidence.store;
+use plindex_runner.host.step;
 use plindex_runner.index;
 use plindex_runner.metadata;
 use plindex_runner.rounds;
@@ -16,7 +17,6 @@ use fs: std.filesystem;
 use std.format;
 use io: std.io.error;
 use std.io.writer;
-use std.process.exec;
 use std.types.bool.bool;
 use std.types.error.err;
 use std.types.option.opt;
@@ -64,24 +64,6 @@ fun fixtures(heap: *A.Allocator, data: *Value) res[str, str] {
         i = i + 1;
     }
     ret res[str, str].ok{writer.memory_text(?buffer)};
-}
-
-# log each command before launch, passing the output path only as child cwd
-# ---
-# f:       private directory and first failure
-# command: runner literals with only allowlisted symbols and generated names
-pub fun step(f: *Files, command: str) {
-    val line: str = make(f, "( {} ) 2>>diagnostics.log\n", command);
-    store(f, "commands.log", line, 1);
-    if (f.failed != nil) { ret; }
-    val status: res[exec.ExitStatus, exec.Error] = exec.run_shell(line, f.dir, exec.Environment.inherit{});
-    if (sel status.err) {
-        f.failed = tree.at(f.heap, command, exec.message(status.err));
-        ret;
-    }
-    if (!exec.exited(status.ok) || exec.code(status.ok) != 0) {
-        f.failed = tree.at(f.heap, command, "failed, see diagnostics.log");
-    }
 }
 
 # use the same separately compiled driver object for both executables

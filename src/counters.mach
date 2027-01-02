@@ -3,7 +3,7 @@
 use plindex_runner.evidence;
 use plindex_runner.evidence.Files;
 use plindex_runner.evidence.make;
-use plindex_runner.local.step;
+use plindex_runner.host.step;
 use plindex_runner.numbers.decimal;
 use plindex_runner.tree;
 use std.types.bool.bool;
@@ -106,21 +106,19 @@ fun launch(f: *Files, name: str, command: str) bool {
 # name:       unique prefix within the private working directory
 # executable: allowlisted driver path
 # expected:   exact verified output including line endings
-# mode:       counters or end-to-end
+# mode:       counters, control or end-to-end
 # events:     one literal event or the IPC group
 # ret:        raw stat log or empty for an unavailable pass
 fun measure(f: *Files, name: str, executable: str, expected: str, mode: str, events: str) str {
-    var setup:   str = "";
-    var control: str = "";
-    if (str_equals(mode, "counters")) {
-        setup   = "trap 'rm -f control ack || exit 1' EXIT && mkfifo control ack && ";
-        control = "-D -1 --control=fifo:control,ack ";
-    }
-
     val raw:     str = make(f, "{}.stat", name);
     val output:  str = make(f, "{}.out", name);
-    val command: str = make(f, "{}LC_ALL=C timeout -k 2 60 perf stat {}--no-scale --no-big-num -x ';' -o {} -e '{}' -- {} {} <batch.bin >{} 2>{}.log",
-        setup, control, raw, events, executable, mode, output, name);
+    var command: str;
+    if (str_equals(mode, "end-to-end")) {
+        command = make(f, "LC_ALL=C timeout -k 2 60 perf stat --no-scale --no-big-num -x ';' -o {} -e '{}' -- {} end-to-end <batch.bin >{} 2>{}.log", raw, events, executable, output, name);
+    }
+    or {
+        command = make(f, "LC_ALL=C timeout -k 2 60 bash bridge.sh {} {} '{}' {} {} 2>{}.log", executable, mode, events, raw, output, name);
+    }
     if (!launch(f, name, command)) { ret ""; }
     evidence.expect(f, output, expected);
     if (f.failed != nil) { ret ""; }
@@ -147,11 +145,13 @@ pub fun capture(f: *Files, language: str, executable: str, expected: str, whole:
 
     val group: str = make(f, "{{{},{}}}", EVENTS[0], EVENTS[1]);
     val ipc:   str = measure(f, make(f, "{}-ipc", prefix), executable, expected, mode, group);
-    var row:   str = make(f, "{}\t{}", cell(f, ipc, EVENTS[0]), cell(f, ipc, EVENTS[1]));
+    if (!whole) { measure(f, make(f, "perf-{}-control-ipc", language), executable, expected, "control", group); }
+    var row: str = make(f, "{}\t{}", cell(f, ipc, EVENTS[0]), cell(f, ipc, EVENTS[1]));
 
     var i: usize = 2;
     for (i < $length_of(EVENTS) && f.failed == nil) {
         val raw: str = measure(f, make(f, "{}-{}", prefix, i + 1), executable, expected, mode, EVENTS[i]);
+        if (!whole) { measure(f, make(f, "perf-{}-control-{}", language, i + 1), executable, expected, "control", EVENTS[i]); }
         row = make(f, "{}\t{}", row, cell(f, raw, EVENTS[i]));
         i   = i + 1;
     }

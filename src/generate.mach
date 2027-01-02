@@ -1,0 +1,101 @@
+# specialize each caller once, with no dispatch or marshalling in its loop
+
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use plindex_runner.metadata.Call;
+use std.types.bool.bool;
+use std.types.string.str;
+
+# portable C support, with a host clock supplied separately
+#[embed("../drivers/c/runtime.c")]
+val C: [_]u8;
+
+# Rust support shared by all signatures
+#[embed("../drivers/rust/runtime.rs")]
+val RUST: [_]u8;
+
+# mach support shared by all signatures
+#[embed("../drivers/mach/runtime.mach")]
+val MACH: [_]u8;
+
+# pinned worker dependencies and target configurations
+#[embed("../drivers/mach/mach.toml")]
+val MANIFEST: [_]u8;
+
+# emit the native C caller or the single common interop caller
+# ---
+# f:        evidence directory
+# call:     reviewed signature
+# external: use the common C boundary
+fun c(f: *Files, call: Call, external: bool) {
+    var element: str = "uint32_t";
+    var extra:   str = "";
+    var arg:     str = "";
+    if (call.output) {
+        element = "uint8_t";
+        extra   = ", uint8_t *";
+        arg     = ", rows[i].out";
+    }
+    store(f, "driver.c", make(f, "#include \"clock.h\"\n#include <stddef.h>\ntypedef {} Element;\nenum {{ OUTPUT = {} }};\n", element, call.output), 0);
+    if (external) { store(f, "driver.c", make(f, "extern uint64_t {}(const Element *, size_t{});\n", call.symbol, extra), 1); }
+    or            { store(f, "driver.c", "#include \"impl.c\"\n", 1); }
+    evidence.bytes(f, "driver.c", ?C[0], $length_of(C), 1);
+    store(f, "driver.c", make(f, "\n__attribute__((noinline))\nvoid pli_batch(const struct row *rows, size_t count, uint64_t *results)\n{{\n    for (size_t i = 0; i < count; ++i)\n        results[i] = {}(rows[i].values, rows[i].length{});\n}}\n", call.symbol, arg), 1);
+}
+
+# specialize the two native slice and pointer callers
+# ---
+# f:    evidence directory
+# call: reviewed signature
+fun native(f: *Files, call: Call) {
+    var flag: str = "false";
+    var rust: str = "";
+    var m:    str = "";
+    if (call.output) {
+        flag = "true";
+        rust = ", row.out";
+        m    = ", rows[i].out";
+    }
+    store(f, "driver.rs", make(f, "mod submission;\ntype Element = {};\nconst OUTPUT: bool = {};\n", call.element, flag), 0);
+    evidence.bytes(f, "driver.rs", ?RUST[0], $length_of(RUST), 1);
+    store(f, "driver.rs", make(f, "\n#[inline(never)]\n#[no_mangle]\nfn pli_batch(rows: &mut [Row<'_>], results: &mut [u64]) {{\n    for (row, result) in rows.iter_mut().zip(results) {{\n        *result = submission::{}(row.values{});\n    }}\n}}\n", call.symbol, rust), 1);
+
+    val path: str = "worker/src/main.mach";
+    store(f, path, make(f, "use worker.submission.{};\ndef Element: {};\nval OUTPUT: u1 = {};\n", call.symbol, call.element, call.output), 0);
+    evidence.bytes(f, path, ?MACH[0], $length_of(MACH), 1);
+    store(f, path, make(f, "\n#[inline(\"never\")]\nfun pli_batch(rows: *Row, count: u64, results: *u64) {{\n    var i: u64;\n    for (i < count) {{\n        results[i] = {}(rows[i].values, rows[i].n{});\n        i = i + 1;\n    }}\n}}\n", call.symbol, m), 1);
+}
+
+# only the explicit interop context exports a C ABI
+# ---
+# f:    evidence directory
+# call: reviewed signature
+fun adapters(f: *Files, call: Call) {
+    var extra: str = "";
+    var rust:  str = "";
+    var m:     str = "";
+    if (call.output) {
+        extra = ", out: *u8";
+        rust  = ", std::slice::from_raw_parts_mut(out, n)";
+        m     = ", out";
+    }
+    var ptr_arg: str = "";
+    if (call.output) { ptr_arg = ", out: *mut u8"; }
+    store(f, "adapter.rs", make(f, "mod submission;\n#[no_mangle]\npub unsafe extern \"C\" fn {}(data: *const {}, n: usize{}) -> u64 {{\n    submission::{}(std::slice::from_raw_parts(data, n){})\n}}\n", call.symbol, call.element, ptr_arg, call.symbol, rust), 0);
+    store(f, "worker/mach.toml", "\n[artifact.adapter]\nkind = \"static\"\nentry = \"adapter.mach\"\nout = \"adapter.a\"\ntargets = [\"*\"]\n", 1);
+    store(f, "worker/src/adapter.mach", make(f, "use worker.submission;\n\n#[symbol(\"{}\")]\npub fun invoke(values: *{}, n: u64{}) u64 {{\n    ret submission.{}(values, n{});\n}}\n", call.symbol, call.element, extra, call.symbol, m), 0);
+}
+
+# materialize only the code needed by this context
+# ---
+# f:        evidence directory containing worker/src
+# call:     reviewed signature
+# external: generate foreign entry points rather than native calls
+pub fun emit(f: *Files, call: Call, external: bool) {
+    evidence.bytes(f, "worker/mach.toml", ?MANIFEST[0], $length_of(MANIFEST), 0);
+    c(f, call, external);
+    if (external) { adapters(f, call); }
+    or            { native(f, call); }
+}

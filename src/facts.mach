@@ -1,0 +1,312 @@
+# schema 2 language profiles and the checkout's typed fact registry
+
+use J: json.value;
+use json.value.Value;
+use plindex_runner.document;
+use plindex_runner.metadata;
+use plindex_runner.metadata.add;
+use plindex_runner.metadata.citation;
+use plindex_runner.metadata.fields;
+use plindex_runner.metadata.key;
+use plindex_runner.metadata.member;
+use plindex_runner.metadata.payload;
+use plindex_runner.metadata.text;
+use plindex_runner.tree;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.collections.map;
+use std.collections.set;
+use std.text.utf8;
+use std.types.bool.bool;
+use std.types.char.char_is_digit;
+use std.types.char.char_is_lower;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# public fact definitions relative to the data checkout
+val SCHEMA: str = "doc/facts.schema.json";
+
+# lazy registry owned by one discovery builder, initially zeroed
+# ---
+# rules: validated value domains by decoded fact ID
+pub rec Catalog {
+    rules: map.Map[str, Rule];
+}
+
+# validate either profile revision before interpreting source filenames
+# ---
+# heap:    snapshot arena
+# root:    data checkout, not the runner project
+# profile: decoded language.json root
+# catalog: shared across languages in this checkout
+# ret:     dotless extension or a diagnostic
+pub fun validate(heap: *A.Allocator, root: str, profile: *Value, catalog: *Catalog) res[str, str] {
+    val schema: *Value = member(heap, profile, "schema");
+    if (schema == nil || !J.value_is_number(schema) || J.value_is_float(schema)) {
+        ret res[str, str].err{"expected integer language schema"};
+    }
+    if (J.value_number(schema) == 1) { ret metadata.language(heap, profile); }
+    if (J.value_number(schema) != 2) { ret res[str, str].err{"expected language schema 1 or 2"}; }
+
+    if (map.is_empty[str, Rule](?catalog.rules)) {
+        val joined: res[str, A.Error] = path.join(heap, root, "doc");
+        if (sel joined.err) { ret res[str, str].err{A.message(joined.err)}; }
+        val dir: res[str, str] = tree.checkout(heap, joined.ok);
+        if (sel dir.err) { ret dir; }
+        val raw: res[str, str] = tree.read(heap, dir.ok, "facts.schema.json");
+        if (sel raw.err) { ret res[str, str].err{raw.err}; }
+        val data: res[*Value, str] = document.decode(heap, raw.ok);
+        if (sel data.err) { ret res[str, str].err{tree.at(heap, SCHEMA, data.err)}; }
+        val loaded: err[str] = registry(heap, data.ok, catalog);
+        if (sel loaded.err) { ret res[str, str].err{tree.at(heap, SCHEMA, loaded.err)}; }
+    }
+    ret language(heap, profile, catalog);
+}
+
+# schema 2 profile fields, with identity supplied by the directory
+# ---
+# schema:    exact revision number
+# name:      language display name
+# version:   edition or release
+# extension: dotless source suffix
+# facts:     sparse object of evidenced values
+rec Profile {
+    schema:    *Value;
+    name:      str;
+    version:   str;
+    extension: str;
+    facts:     *Value;
+}
+
+# one submitted answer
+# ---
+# value:    scalar in the domain specified by the catalog
+# evidence: primary HTTPS citation
+rec Answer {
+    value:    *Value;
+    evidence: str;
+}
+
+# supported JSON Schema value domains
+# ---
+# boolean: both truth values
+# integer: inclusive upper bound, with a fixed lower bound of zero
+# choices: exact decoded string alternatives
+tag Rule: u8 {
+    boolean;
+    integer: i64;
+    choices: set.Set[str];
+}
+
+# check lower snake case with nonempty components
+# ---
+# id:  decoded property name
+# ret: whether the ID can name a submitted fact
+fun identifier(id: str) bool {
+    if (id == nil || !char_is_lower(id[0])) { ret 0; }
+    var i: usize = 1;
+    for (id[i] != 0) {
+        if (id[i] == '_') {
+            if (id[i + 1] == 0 || id[i + 1] == '_') { ret 0; }
+        }
+        or (!char_is_lower(id[i]) && !char_is_digit(id[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# keep decoded evidence and enum labels on one plain TSV line
+# ---
+# s:   decoded text
+# ret: whether the string excludes controls and line separators
+fun cell(s: str) bool {
+    if (s == nil) { ret 0; }
+    val len: usize = str_len(s);
+    var i:   usize;
+    for (i < len) {
+        var cp:    u32;
+        val width: usize = utf8.decode(?s[i], len - i, ?cp);
+        if (width == 0 || cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029) { ret 0; }
+        i = i + width;
+    }
+    ret 1;
+}
+
+# require an integer token, not a float with an integral value
+# ---
+# v:       candidate scalar or nil
+# maximum: inclusive upper bound
+# ret:     whether the number is in range
+fun count(v: *Value, maximum: i64) bool {
+    ret v != nil && J.value_is_number(v) && !J.value_is_float(v) && J.value_number(v) >= 0 && J.value_number(v) <= maximum;
+}
+
+# read the supported value constraints, not a general JSON Schema evaluator
+# ---
+# heap: snapshot arena
+# spec: properties.<id>.properties.value
+# rule: destination domain
+# ret:  whether the domain is complete and supported
+fun domain(heap: *A.Allocator, spec: *Value, rule: *Rule) bool {
+    val kind: *Value = member(heap, spec, "type");
+    if (kind == nil) { ret 0; }
+    val name: str = text(heap, kind, 1);
+    if (name == nil) { ret 0; }
+    if (str_equals(name, "boolean") && J.value_count(spec) == 1) {
+        @rule = Rule.boolean{};
+        ret 1;
+    }
+    if (str_equals(name, "integer") && J.value_count(spec) == 3) {
+        val maximum: *Value = member(heap, spec, "maximum");
+        if (!count(member(heap, spec, "minimum"), 0) || !count(maximum, 2147483647)) { ret 0; }
+        @rule = Rule.integer{J.value_number(maximum)};
+        ret 1;
+    }
+    if (!str_equals(name, "string") || J.value_count(spec) != 2) { ret 0; }
+    val values: *Value = member(heap, spec, "enum");
+    if (values == nil || !J.value_is_array(values) || J.value_count(values) == 0) { ret 0; }
+    var options: set.Set[str] = set.init[str](heap);
+    var i:       usize;
+    for (i < J.value_count(values)) {
+        val item: opt[*Value] = J.value_get(values, i);
+        if (sel item.none) { ret 0; }
+        val label: str = text(heap, item.some, 0);
+        if (!cell(label) || !add(?options, label)) { ret 0; }
+        i = i + 1;
+    }
+    @rule = Rule.choices{options};
+    ret 1;
+}
+
+# compile the whole vocabulary, including facts not supplied by this language
+# ---
+# heap:    snapshot arena
+# data:    public JSON Schema root
+# catalog: destination, updated only after success
+# ret:     success or the first malformed definition
+fun registry(heap: *A.Allocator, data: *Value, catalog: *Catalog) err[str] {
+    if (!payload(heap, data)) { ret err[str].err{"invalid string or duplicate schema field"}; }
+    val properties: *Value = member(heap, data, "properties");
+    if (properties == nil || !J.value_is_object(properties) || J.value_count(properties) == 0) {
+        ret err[str].err{"expected nonempty fact properties"};
+    }
+    var rules: map.Map[str, Rule] = map.init[str, Rule](heap);
+    var i:     usize;
+    for (i < J.value_count(properties)) {
+        val id: str = key(heap, properties, i);
+        if (!identifier(id)) { ret err[str].err{"invalid fact ID"}; }
+        val item: opt[*Value] = J.value_get(properties, i);
+        if (sel item.none) { ret err[str].err{"missing fact definition"}; }
+        val spec: *Value = member(heap, member(heap, item.some, "properties"), "value");
+        var rule: Rule;
+        if (!domain(heap, spec, ?rule)) { ret err[str].err{tree.at(heap, id, "invalid fact value schema")}; }
+        val inserted: res[bool, A.Error] = map.insert[str, Rule](?rules, id, rule);
+        if (sel inserted.err) { ret err[str].err{A.message(inserted.err)}; }
+        i = i + 1;
+    }
+    catalog.rules = rules;
+    ret err[str].ok{};
+}
+
+# match one answer without coercing between scalar types
+# ---
+# heap: snapshot arena
+# rule: domain for this fact ID
+# v:    submitted value
+# ret:  whether the value belongs to that domain
+fun accepts(heap: *A.Allocator, rule: *Rule, v: *Value) bool {
+    if (sel rule.boolean) { ret J.value_is_bool(v); }
+    or (sel rule.integer) { ret count(v, rule.integer); }
+    val label: str = text(heap, v, 0);
+    ret label != nil && set.contains[str](?rule.choices, ?label);
+}
+
+# bind exactly the schema 2 fields and validate only supplied answers
+# ---
+# heap:    snapshot arena
+# profile: parsed language.json root
+# catalog: compiled domains
+# ret:     dotless extension or diagnostic
+fun language(heap: *A.Allocator, profile: *Value, catalog: *Catalog) res[str, str] {
+    var p: Profile;
+    if (!fields[Profile](heap, profile, ?p)) { ret res[str, str].err{"invalid language fields or blank profile text"}; }
+    var i: usize;
+    for (p.extension[i] != 0) {
+        if (!char_is_lower(p.extension[i]) && !char_is_digit(p.extension[i])) { ret res[str, str].err{"invalid source extension"}; }
+        i = i + 1;
+    }
+    if (!J.value_is_object(p.facts)) { ret res[str, str].err{"expected facts object"}; }
+
+    var seen: set.Set[str] = set.init[str](heap);
+    i = 0;
+    for (i < J.value_count(p.facts)) {
+        val id: str = key(heap, p.facts, i);
+        if (!identifier(id) || !add(?seen, id)) { ret res[str, str].err{"invalid or duplicate fact ID"}; }
+        val rule: opt[*Rule] = map.get[str, Rule](?catalog.rules, ?id);
+        if (sel rule.none) { ret res[str, str].err{tree.at(heap, id, "unknown fact")}; }
+        val item: opt[*Value] = J.value_get(p.facts, i);
+        if (sel item.none) { ret res[str, str].err{"missing fact"}; }
+        var answer: Answer;
+        if (!fields[Answer](heap, item.some, ?answer))            { ret res[str, str].err{tree.at(heap, id, "expected value and evidence")}; }
+        if (!accepts(heap, rule.some, answer.value))              { ret res[str, str].err{tree.at(heap, id, "invalid fact value")}; }
+        if (!cell(answer.evidence) || !citation(answer.evidence)) { ret res[str, str].err{tree.at(heap, id, "invalid HTTPS evidence URL")}; }
+        i = i + 1;
+    }
+    ret res[str, str].ok{p.extension};
+}
+
+# use a tiny catalog to distinguish absent, false, zero and invalid scalars
+test facts__domains {
+    var buf:   [131072]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], 131072);
+    if (sel made.err) { ret 1; }
+    val schema: str =
+        \\{"properties":{
+        \\  "enabled":{"properties":{"value":{"type":"boolean"}}},
+        \\  "size":{"properties":{"value":{"type":"integer","minimum":0,"maximum":2}}},
+        \\  "mode":{"properties":{"value":{"type":"string","enum":["abc"]}}}
+        \\}}
+    ;
+    val root: res[*Value, str] = document.decode(?heap, schema);
+    if (sel root.err) { ret 2; }
+    var catalog: Catalog;
+    val loaded:  err[str] = registry(?heap, root.ok, ?catalog);
+    if (sel loaded.err) { ret 3; }
+
+    val samples: str =
+        \\[
+        \\ {"enabled":{"value":false,"evidence":"https://example.org"},"size":{"value":0,"evidence":"https://example.org"}},
+        \\ {"mode":{"value":"a\u0062c","evidence":"https://example.org"}},
+        \\ {"size":{"value":1.0,"evidence":"https://example.org"}},
+        \\ {"size":{"value":3,"evidence":"https://example.org"}},
+        \\ {"enabled":{"value":0,"evidence":"https://example.org"}},
+        \\ {"mode":{"value":"invalid","evidence":"https://example.org"}},
+        \\ {"size":{"value":2,"evidence":"https://example.org/a\tb"}},
+        \\ {"size":{"value":2,"evidence":"https://example.org"},"s\u0069ze":{"value":0,"evidence":"https://example.org"}}
+        \\]
+    ;
+    val cases: res[*Value, str] = document.decode(?heap, samples);
+    if (sel cases.err) { ret 4; }
+    val profile: res[*Value, str] = document.decode(?heap, "{\"schema\":2,\"name\":\"L\",\"version\":\"1\",\"extension\":\"l\",\"facts\":{}}");
+    if (sel profile.err) { ret 5; }
+    val answers: *Value = member(?heap, profile.ok, "facts");
+    if (answers == nil) { ret 6; }
+    var i: usize;
+    for (i < J.value_count(cases.ok)) {
+        val item: opt[*Value] = J.value_get(cases.ok, i);
+        if (sel item.none) { ret 7; }
+        @answers = @item.some;
+        val checked: res[str, str] = validate(?heap, "", profile.ok, ?catalog);
+        if ((sel checked.ok) != (i < 2)) { ret 8 + i::i32; }
+        i = i + 1;
+    }
+}

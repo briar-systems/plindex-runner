@@ -9,16 +9,20 @@ work = "out/{target.name}/{profile.name}"
 arch = "x86_64"
 sys  = "linux"
 abi  = "sysv64"
-env  = "gnu"
 isa  = "x86-64"
+
+[target.darwin-aarch64]
+arch = "aarch64"
+sys  = "darwin"
+env  = "macos"
+abi  = "darwinpcs"
 
 [artifact.worker]
 default = true
 kind = "bin"
 entry = "main.mach"
 out = "{project.work}/bin/worker"
-targets = ["linux-x86_64"]
-link = ["c"]
+targets = ["linux-x86_64", "darwin-aarch64"]
 
 [profile.release]
 default = true
@@ -27,9 +31,7 @@ debug = false
 symbols = true
 simd = "scalarize"
 
-[link.c]
-source = "system"
-name = "c"
-sys = ["linux"]
-arch = ["x86_64"]
-abi = ["sysv64"]
+[dep.std]
+git = "https://github.com/briar-systems/mach-std"
+ref = "tag/v11.20.0"
+pin = "297d83787ab935dee0c050d0ca3c8812b4460d02"

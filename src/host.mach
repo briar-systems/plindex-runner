@@ -1,0 +1,86 @@
+# host services shared by compiler recipes, launch and inspection
+
+use plindex_runner.evidence;
+use plindex_runner.evidence.Files;
+use plindex_runner.evidence.make;
+use plindex_runner.evidence.store;
+use plindex_runner.tree;
+use std.process.exec;
+use std.types.bool.bool;
+use std.types.result.res;
+use std.types.string.str;
+
+# the C standard library has no monotonic clock
+#[embed("../host/posix/clock.h")]
+val CLOCK: [_]u8;
+
+# the Linux supervisor translates byte events to perf FIFO commands
+#[embed("../host/linux/bridge.sh")]
+val BRIDGE: [_]u8;
+
+# log each command before launch, passing the output path only as child cwd
+# ---
+# f:       private directory and first failure
+# command: runner literals with only allowlisted symbols and generated names
+pub fun step(f: *Files, command: str) {
+    val line: str = make(f, "( {} ) 2>>diagnostics.log\n", command);
+    store(f, "commands.log", line, 1);
+    if (f.failed != nil) { ret; }
+    val status: res[exec.ExitStatus, exec.Error] = exec.run_shell(line, f.dir, exec.Environment.inherit{});
+    if (sel status.err) {
+        f.failed = tree.at(f.heap, command, exec.message(status.err));
+        ret;
+    }
+    if (!exec.exited(status.ok) || exec.code(status.ok) != 0) {
+        f.failed = tree.at(f.heap, command, "failed, see diagnostics.log");
+    }
+}
+
+# stage the clock binding and an offline physical copy of the pinned std
+# ---
+# f: fresh evidence directory
+pub fun prepare(f: *Files) {
+    step(f, "mkdir -p worker/src worker/dep");
+    evidence.bytes(f, "clock.h", ?CLOCK[0], $length_of(CLOCK), 0);
+    if (f.failed != nil) { ret; }
+    val dst:    str                              = make(f, "{}/worker/dep/std", f.dir);
+    var args:   [6]str                           = [6]str{"cp", "-R", "--", "dep/std", dst, nil};
+    val status: res[exec.ExitStatus, exec.Error] = exec.run("/bin/cp", ?args[0], exec.Environment.inherit{});
+    if (sel status.err) {
+        f.failed = exec.message(status.err);
+        ret;
+    }
+    if (!exec.exited(status.ok) || exec.code(status.ok) != 0) { f.failed = "run from the runner root after mach dep pull ."; }
+}
+
+# record Linux measurement tools and the perf supervisor
+# ---
+# f: evidence directory
+pub fun identify(f: *Files) {
+    evidence.bytes(f, "bridge.sh", ?BRIDGE[0], $length_of(BRIDGE), 0);
+    step(f, "uname -srm >host.txt && LC_ALL=C lscpu >>host.txt");
+    step(f, "gcc -v >tools.txt 2>&1 && rustc -vV >>tools.txt && mach --version >>tools.txt && ld --version >>tools.txt && objdump --version >>tools.txt");
+}
+
+# retain the linked caller and any out-of-line kernel in one diffable listing
+# ---
+# f:        private evidence directory
+# lang:     runner-owned basename
+# batch:    linked loop symbol
+# symbol:   allowlisted kernel
+# boundary: reject a missing call in isolated and interop builds
+pub fun inspect(f: *Files, lang: str, batch: str, symbol: str, boundary: bool) {
+    step(f, make(f, "objdump -d -C {}.bin >{}.full.asm && objdump -d -C --disassemble={} {}.bin >{}.asm", lang, lang, batch, lang, lang));
+    step(f, make(f, "grep -Fq '<{}>:' {}.asm", batch, lang));
+    if (boundary) { step(f, make(f, "grep -E 'call[q]?[[:space:]].*{}' {}.asm >/dev/null", symbol, lang)); }
+    step(f, make(f, "objdump -d -C --no-addresses --no-show-raw-insn {}.bin >{}.listing && sed -n -e '/<{}>:/,/^$/p' -e '/<[^>]*{}[^>]*>:/,/^$/p' {}.listing >{}.txt && rm {}.listing", lang, lang, batch, symbol, lang, lang, lang));
+}
+
+# preserve both equal and different listings, rejecting diff failures
+# ---
+# f: private evidence directory
+# a: left language
+# b: right language
+pub fun compare(f: *Files, a: str, b: str) {
+    step(f, make(f, "diff -u --label {} --label {} {}.txt {}.txt >{}-{}.diff || test $? -eq 1", a, b, a, b, a, b));
+}
