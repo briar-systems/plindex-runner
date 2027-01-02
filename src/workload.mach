@@ -15,7 +15,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
 
-# independent arrays per lab-u32-v1 sample
+# independent arrays per lab-native-v2 sample
 pub val CALLS: usize = 64;
 
 # elements in each generated row
@@ -47,14 +47,15 @@ fun reference(symbol: str, data: *u32, n: usize) u64 {
 # ---
 # f:     evidence directory
 # count: rows
-# width: words of storage per row
+# width: elements of storage per row
+# size:  bytes per element
 # ret:   header followed by lengths and zero-padded rows, or nil on failure
-fun frame(f: *Files, count: usize, width: usize) *u32 {
+fun frame(f: *Files, count: usize, width: usize, size: usize) *u32 {
     if (count == 0 || count > 256 || width == 0 || width > WIDTH) {
-        f.failed = "fixture set exceeds lab-u32-v1 limits";
+        f.failed = "fixture set exceeds lab-native-v2 limits";
         ret nil;
     }
-    val words: res[*u32, A.Error] = A.zallocate[u32](f.heap, 2 + count * (1 + width));
+    val words: res[*u32, A.Error] = A.zallocate[u32](f.heap, 2 + count + (count * width * size + 3) / 4);
     if (sel words.err) {
         f.failed = A.message(words.err);
         ret nil;
@@ -70,19 +71,99 @@ fun frame(f: *Files, count: usize, width: usize) *u32 {
 # name:     fixture or batch prefix
 # p:        complete frame
 # expected: one decimal result per row
-fun save(f: *Files, name: str, p: *u32, expected: str) {
-    val n: usize = 2 + p[0]::usize * (1 + p[1]::usize);
-    evidence.bytes(f, make(f, "{}.bin", name), p::*u8, n * 4, 0);
+# size:     bytes per element
+fun save(f: *Files, name: str, p: *u32, expected: str, size: usize) {
+    val n: usize = 8 + p[0]::usize * (4 + p[1]::usize * size);
+    evidence.bytes(f, make(f, "{}.bin", name), p::*u8, n, 0);
     evidence.store(f, make(f, "{}.expected", name), expected, 0);
+}
+
+# allocate the guarded output image once, never inside the timed loop
+# ---
+# f:     evidence pass
+# p:     framed input with row lengths
+# name:  fixture or batch prefix
+# cases: optional public answers
+# ret:   canonical scalar returns
+fun filter(f: *Files, p: *u32, name: str, cases: *Value) str {
+    val count:  usize             = p[0]::usize;
+    val width:  usize             = p[1]::usize;
+    val stride: usize             = width + 32;
+    val image:  res[*u8, A.Error] = A.allocate[u8](f.heap, count * stride);
+    if (sel image.err) {
+        f.failed = A.message(image.err);
+        ret "";
+    }
+    val input:    *u8 = (?p[2 + count])::*u8;
+    var i:        usize;
+    var expected: str = "";
+    for (i < count) {
+        val n:   usize = p[2 + i]::usize;
+        val row: *u8   = ?input[i * width];
+        val out: *u8   = ?image.ok[i * stride];
+        var j:   usize;
+        for (j < stride) {
+            out[j] = 0xa5;
+            j      = j + 1;
+        }
+        var used: usize = n;
+        j = n;
+        for (j > 0) {
+            j           = j - 1;
+            out[16 + j] = 0;
+            if (row[j] == 0) { used = used - 1; }
+        }
+        j = n;
+        var k: usize = used;
+        for (j > 0) {
+            j = j - 1;
+            if (row[j] != 0) {
+                k           = k - 1;
+                out[16 + k] = row[j];
+            }
+        }
+        if (cases != nil) {
+            val item: opt[*Value] = J.value_get(cases, i);
+            if (sel item.none) {
+                f.failed = "missing filter case";
+                ret "";
+            }
+            val prefix: *Value = metadata.member(f.heap, item.some, "expected");
+            if (J.value_count(prefix) != used) {
+                f.failed = "reverse filter length mismatch";
+                ret "";
+            }
+            j = 0;
+            for (j < used) {
+                val term: opt[*Value] = J.value_get(prefix, j);
+                if (sel term.none) {
+                    f.failed = "missing filter answer";
+                    ret "";
+                }
+                if (out[16 + j] != J.value_number(term.some)::u8) {
+                    f.failed = "reverse filter prefix mismatch";
+                    ret "";
+                }
+                j = j + 1;
+            }
+        }
+        expected = make(f, "{}{}\n", expected, used);
+        i        = i + 1;
+    }
+    evidence.bytes(f, make(f, "{}.payload", name), image.ok, count * stride, 0);
+    ret expected;
 }
 
 # encode all correctness cases from the validated public contract
 # ---
-# f:      evidence directory
-# symbol: reviewed operation
-# data:   validated kernel metadata
-# ret:    canonical stdout
-pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
+# f:    evidence directory
+# call: reviewed operation and signature
+# data: validated kernel metadata
+# ret:  canonical stdout
+pub fun fixtures(f: *Files, call: metadata.Call, data: *Value) str {
+    val symbol: str   = call.symbol;
+    var size:   usize = 4;
+    if (call.output) { size = 1; }
     val cases: *Value = metadata.member(f.heap, data, "workloads");
     if (cases == nil) {
         f.failed = "missing fixtures";
@@ -101,7 +182,7 @@ pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
         if (n > width) { width = n; }
         i = i + 1;
     }
-    val p: *u32 = frame(f, count, width);
+    val p: *u32 = frame(f, count, width, size);
     if (p == nil) { ret ""; }
     var expected: str = "";
     i = 0;
@@ -113,7 +194,8 @@ pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
         }
         val input: *Value = metadata.member(f.heap, item.some, "input");
         val n:     usize  = J.value_count(input);
-        val row:   *u32   = ?p[2 + count + i * width];
+        val bytes: *u8    = (?p[2 + count])::*u8;
+        val row:   *u8    = ?bytes[i * width * size];
         p[2 + i] = n::u32;
         var j: usize;
         for (j < n) {
@@ -122,10 +204,15 @@ pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
                 f.failed = "missing term";
                 ret "";
             }
-            row[j] = J.value_number(term.some)::u32;
-            j      = j + 1;
+            if (call.output) { row[j] = J.value_number(term.some)::u8; }
+            or               { (row::*u32)[j] = J.value_number(term.some)::u32; }
+            j = j + 1;
         }
-        val answer: u64 = reference(symbol, row, n);
+        if (call.output) {
+            i = i + 1;
+            cnt;
+        }
+        val answer: u64 = reference(symbol, row::*u32, n);
         if (answer != J.value_number(metadata.member(f.heap, item.some, "expected"))::u64) {
             f.failed = "reverse oracle disagrees with fixture";
             ret "";
@@ -133,17 +220,21 @@ pub fun fixtures(f: *Files, symbol: str, data: *Value) str {
         expected = make(f, "{}{}\n", expected, answer);
         i        = i + 1;
     }
-    save(f, "fixtures", p, expected);
+    if (call.output) { expected = filter(f, p, "fixtures", cases); }
+    save(f, "fixtures", p, expected, size);
     ret expected;
 }
 
 # generate distinct rows with a reproducible distribution of zero positions
 # ---
-# f:      evidence directory
-# symbol: reviewed operation
-# ret:    canonical stdout
-pub fun batch(f: *Files, symbol: str) str {
-    val p: *u32 = frame(f, CALLS, WIDTH);
+# f:    evidence directory
+# call: reviewed operation and signature
+# ret:  canonical stdout
+pub fun batch(f: *Files, call: metadata.Call) str {
+    val symbol: str   = call.symbol;
+    var size:   usize = 4;
+    if (call.output) { size = 1; }
+    val p: *u32 = frame(f, CALLS, WIDTH, size);
     if (p == nil) { ret ""; }
     val count:    bool     = str_equals(symbol, "count_nonzero_u32");
     val search:   bool     = str_equals(symbol, "linear_search_zero_u32");
@@ -151,22 +242,25 @@ pub fun batch(f: *Files, symbol: str) str {
     var expected: str      = "";
     var i:        usize;
     for (i < CALLS) {
-        val row: *u32 = ?p[2 + CALLS + i * WIDTH];
+        val bytes: *u8  = (?p[2 + CALLS])::*u8;
+        val row:   *u32 = (?bytes[i * WIDTH * size])::*u32;
         p[2 + i] = WIDTH::u32;
         var j: usize;
         for (j < WIDTH) {
             val bits:  u64 = rand.next(?rng);
             var value: u32 = (bits >> 32)::u32;
-            if (count && (bits & 1) == 0) { value = 0; }
-            if (search && value == 0)     { value = 1; }
-            row[j] = value;
-            j      = j + 1;
+            if ((count || call.output) && (bits & 1) == 0) { value = 0; }
+            if (search && value == 0)                      { value = 1; }
+            if (call.output)                               { (row::*u8)[j] = value::u8; }
+            or                                             { row[j] = value; }
+            j = j + 1;
         }
         if (search && i % 4 != 0) { row[rand.range_u64(?rng, 0, WIDTH)::usize] = 0; }
-        expected = make(f, "{}{}\n", expected, reference(symbol, row, WIDTH));
-        i        = i + 1;
+        if (!call.output)         { expected = make(f, "{}{}\n", expected, reference(symbol, row, WIDTH)); }
+        i = i + 1;
     }
-    save(f, "batch", p, expected);
+    if (call.output) { expected = filter(f, p, "batch", nil); }
+    save(f, "batch", p, expected, size);
     ret expected;
 }
 
