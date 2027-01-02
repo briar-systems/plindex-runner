@@ -2,6 +2,7 @@
 
 use json.value.Value;
 use plindex_runner.document;
+use plindex_runner.facts;
 use plindex_runner.metadata;
 use plindex_runner.tree;
 use plindex_runner.tree.Entry;
@@ -46,6 +47,7 @@ pub rec Language {
 # metadata: validated kernel.json root
 # json:     original kernel.json bytes
 # contract: original spec.md bytes
+# call:     resolved shape and reviewed entry point, if available
 pub rec Kernel {
     id:       str;
     version:  i64;
@@ -53,6 +55,7 @@ pub rec Kernel {
     metadata: *Value;
     json:     str;
     contract: str;
+    call:     metadata.Call;
 }
 
 # one source for a selectable goal
@@ -88,7 +91,9 @@ pub rec Snapshot {
 # heap:     arena for inputs and derived values
 # root:     local checkout
 # snapshot: inventory under construction
+# catalog:  shared type rules, loaded once on demand
 rec Builder {
+    catalog:  facts.Catalog;
     heap:     *A.Allocator;
     root:     str;
     snapshot: Snapshot;
@@ -125,13 +130,14 @@ fun add_spec(b: *Builder, id: str, version: i64, dir: str, files: Vector[Entry])
     var raw:  str;
     val data: res[*Value, str] = read_json(b, file, ?raw);
     if (sel data.err) { ret err[str].err{data.err}; }
-    val valid: err[str] = metadata.kernel(b.heap, id, version, data.ok);
+    var call:  metadata.Call;
+    val valid: err[str] = metadata.kernel(b.heap, id, version, data.ok, ?call);
     if (sel valid.err) { ret err[str].err{tree.at(b.heap, file, valid.err)}; }
 
     val spec: str           = files.data[1].relative;
     val text: res[str, str] = tree.read(b.heap, b.root, spec);
     if (sel text.err) { ret err[str].err{text.err}; }
-    val row:   Kernel              = Kernel{id: id, version: version, spec: spec, metadata: data.ok, json: raw, contract: text.ok};
+    val row:   Kernel              = Kernel{id: id, version: version, spec: spec, metadata: data.ok, json: raw, contract: text.ok, call: call};
     val added: res[usize, A.Error] = vector.push[Kernel](?b.snapshot.kernels, row);
     if (sel added.err) { ret err[str].err{A.message(added.err)}; }
     ret err[str].ok{};
@@ -265,7 +271,7 @@ fun add_language(b: *Builder, dir: Entry) err[str] {
     val file:    str              = entries.ok.data[profile].relative;
     val data:    res[*Value, str] = read_json(b, file, nil);
     if (sel data.err) { ret err[str].err{data.err}; }
-    val extension: res[str, str] = metadata.language(b.heap, data.ok);
+    val extension: res[str, str] = facts.validate(b.heap, b.root, data.ok, ?b.catalog);
     if (sel extension.err) { ret err[str].err{tree.at(b.heap, file, extension.err)}; }
     val row:   Language            = Language{id: dir.name, profile: data.ok};
     val added: res[usize, A.Error] = vector.push[Language](?b.snapshot.languages, row);

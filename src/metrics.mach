@@ -1,0 +1,227 @@
+# deterministic language facts and source measurements from a validated snapshot
+
+use J: json.value;
+use json.value.Value;
+#[testing]
+use plindex_runner.document;
+use plindex_runner.index;
+use plindex_runner.metadata;
+use A: std.allocator;
+#[testing]
+use std.allocator.fixed;
+use std.collections.sort;
+use std.format;
+use std.io.writer;
+use std.types.bool.bool;
+use std.types.char.char_is_space;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_equals;
+
+# render all rows before publishing any of them
+# ---
+# heap:     command arena
+# snapshot: validated discovery result
+# ret:      TSV without the final newline or a diagnostic
+pub fun report(heap: *A.Allocator, snapshot: *index.Snapshot) res[str, str] {
+    var buffer: writer.Memory;
+    var w:      writer.Writer                  = writer.memory_growing(?buffer, heap);
+    val header: res[usize, format.FormatError] = format.format(?w, "language\tfeature\ttype\tvalue\tevidence");
+    if (sel header.err) { ret res[str, str].err{format.message(header.err)}; }
+
+    var next: usize;
+    var i:    usize;
+    for (i < snapshot.languages.len) {
+        val lang:    *index.Language = ?snapshot.languages.data[i];
+        val totals:  Totals          = measure(snapshot, lang.id, ?next);
+        val written: err[str]        = rows(heap, ?w, lang, ?totals);
+        if (sel written.err) { ret res[str, str].err{written.err}; }
+        i = i + 1;
+    }
+    ret res[str, str].ok{writer.memory_text(?buffer)};
+}
+
+# counts in output order, aggregated across all goals
+# ---
+# implementations: number of submitted files
+# kernels:         distinct kernel IDs
+# nonblank_lines:  lines containing at least one non-whitespace byte
+# revisions:       distinct kernel and revision pairs
+# source_bytes:    UTF-8 bytes including original line endings
+rec Totals {
+    implementations: usize;
+    kernels:         usize;
+    nonblank_lines:  usize;
+    revisions:       usize;
+    source_bytes:    usize;
+}
+
+# consume one language in snapshot order without rescanning prior sources
+# ---
+# snapshot: ordered implementations
+# language: current language ID
+# next:     cursor advanced to the first file of the next language
+# ret:      measurements, including zeros for an empty selection
+fun measure(snapshot: *index.Snapshot, language: str, next: *usize) Totals {
+    var totals:   Totals;
+    var previous: *index.Implementation;
+    for (@next < snapshot.implementations.len) {
+        val file: *index.Implementation = ?snapshot.implementations.data[@next];
+        if (!str_equals(file.language, language)) { brk; }
+        val first: bool = previous == nil || !str_equals(previous.kernel, file.kernel);
+        if (first)                                     { totals.kernels = totals.kernels + 1; }
+        if (first || previous.version != file.version) { totals.revisions = totals.revisions + 1; }
+        totals.implementations = totals.implementations + 1;
+
+        # count on the first nonblank byte, including on unterminated final lines
+        var i:    usize;
+        var used: bool;
+        for (file.code[i] != 0) {
+            val c: u8 = file.code[i];
+            if (c == '\n' || c == '\r') { used = 0; }
+            or (!used && !char_is_space(c)) {
+                totals.nonblank_lines = totals.nonblank_lines + 1;
+                used                  = 1;
+            }
+            i = i + 1;
+        }
+        totals.source_bytes = totals.source_bytes + i;
+        previous            = file;
+        @next               = @next + 1;
+    }
+    ret totals;
+}
+
+# decoded key with its original validated answer
+# ---
+# id:     fact ID
+# answer: value and evidence object
+rec Fact {
+    id:     str;
+    answer: *Value;
+}
+
+# sort by logical ID rather than JSON member order or escape spelling
+# ---
+# a:   first fact
+# b:   second fact
+# ret: bytewise comparison of decoded IDs
+fun order(a: *Fact, b: *Fact) i64 {
+    ret str_compare(a.id, b.id);
+}
+
+# emit a validated answer without stringifying JSON escapes or coercing false to zero
+# ---
+# heap:     command arena
+# w:        buffered output
+# language: language ID
+# fact:     one submitted value
+# ret:      success or a decoding or output diagnostic
+fun emit(heap: *A.Allocator, w: *writer.Writer, language: str, fact: *Fact) err[str] {
+    val value: *Value = metadata.member(heap, fact.answer, "value");
+    val url:   *Value = metadata.member(heap, fact.answer, "evidence");
+    if (value == nil || url == nil) { ret err[str].err{"cannot read answer"}; }
+    val evidence: str = metadata.text(heap, url, 1);
+    if (evidence == nil) { ret err[str].err{"cannot decode evidence"}; }
+    var line: res[usize, format.FormatError];
+    if (J.value_is_bool(value)) {
+        var label: str = "false";
+        if (J.value_bool(value)) { label = "true"; }
+        line = format.format(w, "\n{}\t{}\tboolean\t{}\t{}", language, fact.id, label, evidence);
+    }
+    or (J.value_is_string(value)) {
+        val label: str = metadata.text(heap, value, 0);
+        if (label == nil) { ret err[str].err{"cannot decode enum"}; }
+        line = format.format(w, "\n{}\t{}\tenum\t{}\t{}", language, fact.id, label, evidence);
+    }
+    or {
+        line = format.format(w, "\n{}\t{}\tinteger\t{}\t{}", language, fact.id, J.value_number(value), evidence);
+    }
+    if (sel line.err) { ret err[str].err{format.message(line.err)}; }
+    ret err[str].ok{};
+}
+
+# report only known facts, followed by the separate measured namespace
+# ---
+# heap:   command arena
+# w:      buffered output
+# lang:   discovered language
+# totals: source measurements for this language
+# ret:    success or diagnostic
+fun rows(heap: *A.Allocator, w: *writer.Writer, lang: *index.Language, totals: *Totals) err[str] {
+    val schema: *Value = metadata.member(heap, lang.profile, "schema");
+    if (schema == nil) { ret err[str].err{"cannot read language schema"}; }
+    if (J.value_number(schema) == 2) {
+        val facts: *Value = metadata.member(heap, lang.profile, "facts");
+        if (facts == nil) { ret err[str].err{"cannot read facts"}; }
+        val n:      usize               = J.value_count(facts);
+        val sorted: res[*Fact, A.Error] = A.allocate[Fact](heap, n);
+        if (sel sorted.err) { ret err[str].err{A.message(sorted.err)}; }
+        var i: usize;
+        for (i < n) {
+            val id:   str         = metadata.key(heap, facts, i);
+            val item: opt[*Value] = J.value_get(facts, i);
+            if (sel item.none) { ret err[str].err{"cannot read fact"}; }
+            if (id == nil)     { ret err[str].err{"cannot decode fact ID"}; }
+            sorted.ok[i] = Fact{id: id, answer: item.some};
+            i            = i + 1;
+        }
+        sort.sort_by[Fact](sorted.ok, n, order);
+        i = 0;
+        for (i < n) {
+            val written: err[str] = emit(heap, w, lang.id, ?sorted.ok[i]);
+            if (sel written.err) { ret written; }
+            i = i + 1;
+        }
+    }
+
+    $each f in $fields(Totals) {
+        val line: res[usize, format.FormatError] = format.format(w, "\n{}\tmeasured.{}\tinteger\t{}\timpl/{}/", lang.id, f.name, totals.[f], lang.id);
+        if (sel line.err) { ret err[str].err{format.message(line.err)}; }
+    }
+    ret err[str].ok{};
+}
+
+# check exact rows for unsorted answers, repeated goals and distinct revisions
+test facts__report {
+    var buf:   [32768]u8;
+    var state: fixed.FixedState;
+    var heap:  A.Allocator;
+    val made:  err[A.Error] = fixed.make(?heap, ?state, ?buf[0], 32768);
+    if (sel made.err) { ret 1; }
+    val src: str =
+        \\{"schema":2,"name":"L","version":"1","extension":"l","facts":{
+        \\ "size":{"value":0,"evidence":"https://example.org"},
+        \\ "on":{"value":false,"evidence":"https://example.org/\u0061"}}}
+    ;
+    val profile: res[*Value, str] = document.decode(?heap, src);
+    if (sel profile.err) { ret 2; }
+    var language: index.Language          = index.Language{id: "l", profile: profile.ok};
+    var files:    [3]index.Implementation = [3]index.Implementation{
+        index.Implementation{language: "l", kernel: "a", version: 1, goal: "idiomatic", code: "x\r\n \n"},
+        index.Implementation{language: "l", kernel: "a", version: 1, goal: "strict", code: "\t"},
+        index.Implementation{language: "l", kernel: "a", version: 2, goal: "strict", code: "y\nz"}
+    };
+    var snapshot: index.Snapshot;
+    snapshot.languages.data       = ?language;
+    snapshot.languages.len        = 1;
+    snapshot.implementations.data = ?files[0];
+    snapshot.implementations.len  = 3;
+    val result: res[str, str] = report(?heap, ?snapshot);
+    if (sel result.err) { ret 3; }
+    val expected: str =
+        \\language	feature	type	value	evidence
+        \\l	on	boolean	false	https://example.org/a
+        \\l	size	integer	0	https://example.org
+        \\l	measured.implementations	integer	3	impl/l/
+        \\l	measured.kernels	integer	1	impl/l/
+        \\l	measured.nonblank_lines	integer	3	impl/l/
+        \\l	measured.revisions	integer	2	impl/l/
+        \\l	measured.source_bytes	integer	9	impl/l/
+    ;
+    if (!str_equals(result.ok, expected)) { ret 4; }
+}
