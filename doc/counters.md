@@ -6,8 +6,10 @@ Call `counters.capture` after all timed samples, once per language and measureme
 
 Each pass starts a fresh process with `batch.bin` on stdin. The two contexts measure different work:
 
-- `whole=false` runs `<executable> counters` under `perf stat -D -1 --control=fifo:control,ack`. Events start disabled. The driver sends `enable\n`, waits for acknowledgement, runs the batch, sends `disable\n` and waits again. Perf 7.4 writes `ack\n` **plus a NUL byte** per command. The count includes some control and synchronization overhead at the boundaries. Each pass owns both FIFOs until shell exit, including on timeout. Do not run passes concurrently in the same directory.
+- `whole=false` runs `<executable> counters` under `perf stat -D -1 --control=fifo:control,ack`. After warmup and reset the worker signals ready (`R`) and waits for go (`G`). The Linux supervisor in `host/linux/bridge.sh` enables events and waits for perf to acknowledge before sending go. The worker runs the batch, signals done (`D`) and waits for a second `G` after the supervisor disables events and receives acknowledgement. Only the supervisor speaks the perf protocol. Each pass owns its FIFOs. Do not run concurrently in the same directory.
 - `whole=true` runs `<executable> end-to-end` under perf without FIFOs. This includes process startup, input handling, computation, output and teardown, not the runner's work to launch perf or validate stdout. The hardware events still count only user space.
+
+Each gated pass has a matching `perf-<language>-control-<pass>` launch. It performs the same warmup and handshake but skips the batch in the window and returns the checked warmup results. Read its raw `.stat` and `.status` beside the corresponding measurement. The window includes synchronization and worker bookkeeping. Counts are neither kernel-only nor control-subtracted. End-to-end counts cover the entire process and have no empty-window control.
 
 For every zero exit from `perf stat`, stdout must match the expected batch output byte for byte, including line endings. A mismatch or failure to read that output fails the run even if counters are missing.
 
